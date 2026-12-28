@@ -49,6 +49,8 @@ priv const ROUTE_UNLOAD_ROOT: u32 = 45u32
 priv const ROUTE_UNLOAD_MODELS: u32 = 46u32
 priv const ROUTE_MESSAGES_V1V1: u32 = 47u32
 priv const ROUTE_OPTIONS_MSG_V1V1: u32 = 48u32
+priv const ROUTE_APPLY_TEMPLATE: u32 = 49u32
+priv const ROUTE_OPTIONS_APPLY_TEMPLATE: u32 = 50u32
 
 priv const SSE_TOPIC_STATE: str = "state"
 priv const SSE_TOPIC_LOGS: str = "logs"
@@ -90,7 +92,10 @@ priv struct ActiveFlight {
     got_first_token: bool
     prompt_tokens_est: u32
     emit: StreamEmitState
-    parser: basalt_blood.chat.StreamOutputParser
+    parser: basalt_blood.chat.DialectOutputParser
+    stop_matcher: basalt_blood.chat.StopMatcher
+    want_logprobs: bool
+    lp_buf: std.bytes.Bytes
     mon_output: std.bytes.Bytes
     mon_reasoning: std.bytes.Bytes
     mon_tools: Vec<MonitorToolCall>
@@ -247,6 +252,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_with_plan(.Post, "/v1/completions", ROUTE_COMPLETIONS, post_plan)?
     b.add_with_plan(.Post, "/v1/messages", ROUTE_MESSAGES, post_plan)?
     b.add_with_plan(.Post, "/v1/v1/messages", ROUTE_MESSAGES_V1V1, post_plan)?
+    b.add_with_plan(.Post, "/apply-template", ROUTE_APPLY_TEMPLATE, post_plan)?
 
     // Static Web UI shell & assets
     b.add_with_plan(.Get, "/", ROUTE_INDEX, .Discard)?
@@ -261,6 +267,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_with_plan(.Options, "/v1/messages", ROUTE_OPTIONS_MSG, .Discard)?
     b.add_with_plan(.Options, "/v1/v1/messages", ROUTE_OPTIONS_MSG_V1V1, .Discard)?
     b.add_with_plan(.Options, "/v1/models", ROUTE_OPTIONS_MODELS, .Discard)?
+    b.add_with_plan(.Options, "/apply-template", ROUTE_OPTIONS_APPLY_TEMPLATE, .Discard)?
 }
 
 priv fn json_response(status: u16, move body: str) -> http.Response {
@@ -406,7 +413,8 @@ priv fn extract_monitor_tools(body: [u8]) -> Vec<MonitorToolInfo> {
     }
 }
 
-priv fn map_anthropic_stop(finish_reason: str, used_tool: bool) -> str {
+priv fn map_anthropic_stop(finish_reason: str, used_tool: bool, stop_hit: bool) -> str {
+    if stop_hit { return "stop_sequence" }
     if used_tool && finish_reason == "stop" { return "tool_use" }
     if finish_reason == "length" { return "max_tokens" }
     "end_turn"
@@ -831,14 +839,23 @@ priv fn run_non_streaming(
     }
     defer basalt_blood.engine.Engine.release(eng_h)
 
-    let parser = basalt_blood.chat.StreamOutputParser.new(basalt_blood.chat.ParserOpts {
-        start_in_reasoning: parsed.start_in_reasoning,
-        parse_tools: parsed.parse_tools,
-        by_id: uses_control_marks,
-    })
+    let parser = basalt_blood.chat.DialectOutputParser.new(
+        basalt_blood.chat.DialectParserOpts {
+            format: parsed.chat_format,
+            start_in_reasoning: parsed.start_in_reasoning,
+            parse_tools: parsed.parse_tools,
+            by_id: uses_control_marks,
+            json_answer: parsed.json_answer,
+            hytk_suffix: parsed.hytk_suffix.clone(),
+        },
+        parsed.tools,
+    )
     if !parsed.forced_opening.is_empty() {
         parser.seed_forced_opening(parsed.forced_opening)
     }
+    let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
+    let want_lp = parsed.top_logprobs >= 0i32
+    let lp_buf = if want_lp { std.bytes.Bytes.with_capacity(512u64) } else { std.bytes.Bytes.new() }
     let reasoning_buf = std.bytes.Bytes.with_capacity(256u64)
     let content_buf = std.bytes.Bytes.with_capacity(256u64)
     let tools_json: Vec<str> = []
@@ -857,25 +874,44 @@ priv fn run_non_streaming(
     let finish_reason: str = "stop"
     let got_first = false
     let first_ns: u64 = 0u64
+    let cancelled_for_stop = false
 
     loop {
         match basalt_blood.engine.Engine.next_step(eng_h) {
-            .Token { text, .. } => {
+            .Token { text, logprobs_json, .. } => {
                 if !got_first {
                     got_first = true
                     first_ns = std.perf.now_ns()
                     let dt_s: f64 = (first_ns - t_start).to_f64() / 1_000_000_000.0
                     m.ttft_seconds.observe(dt_s)
                 }
+                if want_lp && !logprobs_json.is_empty() {
+                    if lp_buf.len() > 0u64 { lp_buf.push_byte(',') }
+                    lp_buf.push_str(logprobs_json)
+                }
                 if parsed.kind is .OpenAiCompletion {
-                    content_buf.push_str(text)
+                    let hit = stop_matcher.push(text) { sl => content_buf.push_bytes(sl) }
+                    if hit && !cancelled_for_stop {
+                        cancelled_for_stop = true
+                        basalt_blood.engine.Engine.cancel(eng_h)
+                    }
                 } else {
+                    let hit_any = false
                     parser.feed(text) { ch, sl =>
                         match ch {
                             .Reasoning => reasoning_buf.push_bytes(sl)
-                            .Content => content_buf.push_bytes(sl)
-                            .ToolCallJson => tools_json.push(std.text.from_utf8_lossy(sl))
+                            .Content => {
+                                let hit = stop_matcher.push(sl) { s2 => content_buf.push_bytes(s2) }
+                                if hit { hit_any = true }
+                            }
+                            .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                                tools_json.push(std.text.from_utf8_lossy(sl))
+                            }
                         }
+                    }
+                    if hit_any && !cancelled_for_stop {
+                        cancelled_for_stop = true
+                        basalt_blood.engine.Engine.cancel(eng_h)
                     }
                 }
             }
@@ -936,14 +972,23 @@ priv fn run_non_streaming(
         }
     }
     if !(parsed.kind is .OpenAiCompletion) {
-        parser.finish { ch, sl =>
-            match ch {
-                .Reasoning => reasoning_buf.push_bytes(sl)
-                .Content => content_buf.push_bytes(sl)
-                .ToolCallJson => tools_json.push(std.text.from_utf8_lossy(sl))
+        if !(stop_matcher.hit is .Some(_)) {
+            parser.finish(finish_reason == "length") { ch, sl =>
+                match ch {
+                    .Reasoning => reasoning_buf.push_bytes(sl)
+                    .Content => {
+                        let _ = stop_matcher.push(sl) { s2 => content_buf.push_bytes(s2) }
+                    }
+                    .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                        tools_json.push(std.text.from_utf8_lossy(sl))
+                    }
+                }
             }
         }
     }
+    stop_matcher.flush { s2 => content_buf.push_bytes(s2) }
+    let stop_hit_str: Option<str> = stop_matcher.hit.clone()
+    let stop_did_hit = stop_hit_str is .Some(_)
     m.prompt_tokens_total.add(prompt_toks.to_u64())
     m.completion_tokens_total.add(comp_toks.to_u64())
 
@@ -1005,6 +1050,11 @@ priv fn run_non_streaming(
             }
             out.push_str("},\"finish_reason\":")
             std.json.push_str(mut out, eff_finish)
+            if want_lp {
+                out.push_str(",\"logprobs\":{\"content\":[")
+                out.push_bytes(lp_buf.view_of())
+                out.push_str("]}")
+            }
             out.push_str("}],\"usage\":{\"prompt_tokens\":")
             out.push_u64(prompt_toks.to_u64())
             out.push_str(",\"completion_tokens\":")
@@ -1049,7 +1099,7 @@ priv fn run_non_streaming(
             out.push_str("}}")
         }
         .AnthropicMessages => {
-            let stop_r = map_anthropic_stop(finish_reason, valid_calls.len() > 0u64)
+            let stop_r = map_anthropic_stop(finish_reason, valid_calls.len() > 0u64, stop_did_hit)
             out.push_str("{\"id\":")
             std.json.push_str(mut out, req_id_str)
             out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
@@ -1089,8 +1139,17 @@ priv fn run_non_streaming(
             }
             out.push_str("],\"stop_reason\":")
             std.json.push_str(mut out, stop_r)
-            out.push_str(",\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+            out.push_str(",\"stop_sequence\":")
+            match stop_hit_str {
+                .Some(ss) => std.json.push_str(mut out, ss)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"usage\":{\"input_tokens\":")
             out.push_u64(prompt_toks.to_u64())
+            if reused_toks > 0u32 {
+                out.push_str(",\"cache_read_input_tokens\":")
+                out.push_u64(cached_toks)
+            }
             out.push_str(",\"output_tokens\":")
             out.push_u64(comp_toks.to_u64())
             out.push_str("}}")
@@ -1190,8 +1249,17 @@ priv fn handle_exchange_request(
     let now_sec: u64 = now_ms / 1000u64
     let now_ns: u64 = std.perf.now_ns()
     match req.route_id {
-        ROUTE_OPTIONS_CHAT | ROUTE_OPTIONS_COMP | ROUTE_OPTIONS_MSG | ROUTE_OPTIONS_MSG_V1V1 | ROUTE_OPTIONS_MODELS => {
+        ROUTE_OPTIONS_CHAT | ROUTE_OPTIONS_COMP | ROUTE_OPTIONS_MSG | ROUTE_OPTIONS_MSG_V1V1 | ROUTE_OPTIONS_MODELS | ROUTE_OPTIONS_APPLY_TEMPLATE => {
             .Reply(http.Response.no_content())
+        }
+        ROUTE_APPLY_TEMPLATE => {
+            let info = basalt_blood.engine.Engine.info()
+            let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+            let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
+            let out_json = render_apply_template_json(req.body_bytes(), fmt, info.hytk_suffix, today) catch {
+                err => return .Reply(api_error_response(err))
+            }
+            .Reply(json_response(200u16, move out_json))
         }
         ROUTE_HEALTH | ROUTE_API_HEALTH => {
             let info = basalt_blood.engine.Engine.info()
@@ -1370,14 +1438,15 @@ priv fn handle_exchange_request(
             let body_bytes: [u8] = req.body_bytes()
             let raw_input_str = std.text.from_utf8_lossy(body_bytes)
             let mon_tools_offered = extract_monitor_tools(body_bytes)
+            let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
             let parsed = match req.route_id {
-                ROUTE_CHAT => parse_openai_chat(body_bytes, info.model_id, fmt) catch {
+                ROUTE_CHAT => parse_openai_chat_ex(body_bytes, info.model_id, fmt, info.hytk_suffix, today) catch {
                     err => return .Reply(api_error_response(err))
                 }
                 ROUTE_COMPLETIONS => parse_openai_completion(body_bytes, info.model_id) catch {
                     err => return .Reply(api_error_response(err))
                 }
-                _ => parse_anthropic_messages(body_bytes, info.model_id, fmt) catch {
+                _ => parse_anthropic_messages_ex(body_bytes, info.model_id, fmt, info.hytk_suffix, today) catch {
                     err => return .Reply(api_error_response(err))
                 }
             }
@@ -1499,14 +1568,21 @@ priv fn handle_exchange_request(
                     now_ms,
                     now_ns: start_ns,
                 })
-                let stream_parser = basalt_blood.chat.StreamOutputParser.new(basalt_blood.chat.ParserOpts {
-                    start_in_reasoning: parsed.start_in_reasoning,
-                    parse_tools: parsed.parse_tools,
-                    by_id: info.uses_control_marks,
-                })
+                let stream_parser = basalt_blood.chat.DialectOutputParser.new(
+                    basalt_blood.chat.DialectParserOpts {
+                        format: parsed.chat_format,
+                        start_in_reasoning: parsed.start_in_reasoning,
+                        parse_tools: parsed.parse_tools,
+                        by_id: info.uses_control_marks,
+                        json_answer: parsed.json_answer,
+                        hytk_suffix: parsed.hytk_suffix.clone(),
+                    },
+                    parsed.tools,
+                )
                 if !parsed.forced_opening.is_empty() {
                     stream_parser.seed_forced_opening(parsed.forced_opening)
                 }
+                let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
                 let fl = ActiveFlight {
                     request_id: meta.request_id,
                     engine_handle: eng_h,
@@ -1530,6 +1606,9 @@ priv fn handle_exchange_request(
                         anth_used_tool: false,
                     },
                     parser: move stream_parser,
+                    stop_matcher: move stop_matcher,
+                    want_logprobs: parsed.top_logprobs >= 0i32,
+                    lp_buf: std.bytes.Bytes.new(),
                     mon_output: std.bytes.Bytes.with_capacity(256u64),
                     mon_reasoning: std.bytes.Bytes.with_capacity(256u64),
                     mon_tools: [],
@@ -1576,6 +1655,9 @@ priv fn handle_exchange_pull(
         prompt_tokens_est,
         emit,
         parser,
+        stop_matcher,
+        want_logprobs,
+        lp_buf,
         mon_output,
         mon_reasoning,
         mon_tools,
@@ -1613,6 +1695,9 @@ priv fn handle_exchange_pull(
             prompt_tokens_est,
             emit,
             parser,
+            stop_matcher,
+            want_logprobs,
+            lp_buf,
             mon_output,
             mon_reasoning,
             mon_tools,
@@ -1635,31 +1720,82 @@ priv fn handle_exchange_pull(
     // a stream while buffering a large tool call or long reasoning tag).
     let pull_t0 = std.perf.now_ns()
     let silent_steps: u64 = 0u64
+    let stop_cancelled = false
     loop {
         match basalt_blood.engine.Engine.next_step(engine_handle) {
-            .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, .. } => {
+            .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, logprobs_json, .. } => {
                 let now_ns = std.perf.now_ns()
                 let observe_ttft = !got_first_token
                 if observe_ttft {
                     got_first_token = true
                     first_token_ns = now_ns
                 }
+                let _ = logprobs_json
+                let _ = want_logprobs
                 if emit.kind is .OpenAiCompletion {
-                    push_capped_bytes(mut mon_output, text)
-                    write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, text, b"")
+                    let hit = stop_matcher.push(text) { sl =>
+                        push_capped_bytes(mut mon_output, sl)
+                        if pending_sse_pos < pending_sse.len() {
+                            write_openai_completion_sse(mut pending_sse, emit.req_id_str, emit.created, emit.model, sl, b"")
+                        } else {
+                            write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, sl, b"")
+                        }
+                    }
+                    if hit && !stop_cancelled {
+                        stop_cancelled = true
+                        basalt_blood.engine.Engine.cancel(engine_handle)
+                    }
                 } else {
+                    let hit_any = false
                     parser.feed(text) { ch, sl =>
-                        emit_parsed_channel_to_sse(
-                            mut emit,
-                            ch,
-                            sl,
-                            mut out,
-                            mut pending_sse,
-                            pending_sse_pos,
-                            mut mon_output,
-                            mut mon_reasoning,
-                            mut mon_tools,
-                        )
+                        match ch {
+                            .Content => {
+                                let hit = stop_matcher.push(sl) { safe_sl =>
+                                    emit_parsed_channel_to_sse(
+                                        mut emit,
+                                        .Content,
+                                        safe_sl,
+                                        mut out,
+                                        mut pending_sse,
+                                        pending_sse_pos,
+                                        mut mon_output,
+                                        mut mon_reasoning,
+                                        mut mon_tools,
+                                    )
+                                }
+                                if hit { hit_any = true }
+                            }
+                            .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                                emit_parsed_channel_to_sse(
+                                    mut emit,
+                                    .ToolCallJson,
+                                    sl,
+                                    mut out,
+                                    mut pending_sse,
+                                    pending_sse_pos,
+                                    mut mon_output,
+                                    mut mon_reasoning,
+                                    mut mon_tools,
+                                )
+                            }
+                            .Reasoning => {
+                                emit_parsed_channel_to_sse(
+                                    mut emit,
+                                    .Reasoning,
+                                    sl,
+                                    mut out,
+                                    mut pending_sse,
+                                    pending_sse_pos,
+                                    mut mon_output,
+                                    mut mon_reasoning,
+                                    mut mon_tools,
+                                )
+                            }
+                        }
+                    }
+                    if hit_any && !stop_cancelled {
+                        stop_cancelled = true
+                        basalt_blood.engine.Engine.cancel(engine_handle)
                     }
                 }
                 if pending_sse_pos < pending_sse.len() {
@@ -1684,6 +1820,9 @@ priv fn handle_exchange_pull(
                         prompt_tokens_est,
                         emit,
                         parser,
+                        stop_matcher,
+                        want_logprobs,
+                        lp_buf,
                         mon_output,
                         mon_reasoning,
                         mon_tools,
@@ -1711,6 +1850,9 @@ priv fn handle_exchange_pull(
                         prompt_tokens_est,
                         emit,
                         parser,
+                        stop_matcher,
+                        want_logprobs,
+                        lp_buf,
                         mon_output,
                         mon_reasoning,
                         mon_tools,
@@ -1739,12 +1881,66 @@ priv fn handle_exchange_pull(
                 drafts_accepted,
                 draft_windows,
             } => {
-                if !(emit.kind is .OpenAiCompletion) {
-                    parser.finish { ch, sl =>
+                if !(emit.kind is .OpenAiCompletion) && !(stop_matcher.hit is .Some(_)) {
+                    parser.finish(finish_reason == "length") { ch, sl =>
+                        match ch {
+                            .Content => {
+                                let _ = stop_matcher.push(sl) { safe_sl =>
+                                    emit_parsed_channel_to_sse(
+                                        mut emit,
+                                        .Content,
+                                        safe_sl,
+                                        mut out,
+                                        mut pending_sse,
+                                        pending_sse_pos,
+                                        mut mon_output,
+                                        mut mon_reasoning,
+                                        mut mon_tools,
+                                    )
+                                }
+                            }
+                            .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                                emit_parsed_channel_to_sse(
+                                    mut emit,
+                                    .ToolCallJson,
+                                    sl,
+                                    mut out,
+                                    mut pending_sse,
+                                    pending_sse_pos,
+                                    mut mon_output,
+                                    mut mon_reasoning,
+                                    mut mon_tools,
+                                )
+                            }
+                            .Reasoning => {
+                                emit_parsed_channel_to_sse(
+                                    mut emit,
+                                    .Reasoning,
+                                    sl,
+                                    mut out,
+                                    mut pending_sse,
+                                    pending_sse_pos,
+                                    mut mon_output,
+                                    mut mon_reasoning,
+                                    mut mon_tools,
+                                )
+                            }
+                        }
+                    }
+                }
+                stop_matcher.flush { safe_sl =>
+                    if emit.kind is .OpenAiCompletion {
+                        push_capped_bytes(mut mon_output, safe_sl)
+                        if pending_sse_pos < pending_sse.len() {
+                            write_openai_completion_sse(mut pending_sse, emit.req_id_str, emit.created, emit.model, safe_sl, b"")
+                        } else {
+                            write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, safe_sl, b"")
+                        }
+                    } else {
                         emit_parsed_channel_to_sse(
                             mut emit,
-                            ch,
-                            sl,
+                            .Content,
+                            safe_sl,
                             mut out,
                             mut pending_sse,
                             pending_sse_pos,
@@ -1754,6 +1950,11 @@ priv fn handle_exchange_pull(
                         )
                     }
                 }
+                let stop_hit_str: str = match stop_matcher.hit {
+                    .Some(ss) => ss.clone()
+                    .None => ""
+                }
+                let stop_did_hit = !stop_hit_str.is_empty()
                 let eff_fr: str = if emit.tool_index > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
                 let stage_final = pending_sse_pos < pending_sse.len() || out.len() >= PULL_MAX_EMIT_BYTES
                 match emit.kind {
@@ -1805,11 +2006,11 @@ priv fn handle_exchange_pull(
                                 write_anthropic_sse_block_stop(mut out, emit.anth_block_idx)
                             }
                         }
-                        let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool)
+                        let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool, stop_did_hit)
                         if stage_final {
-                            write_anthropic_sse_finish(mut pending_sse, stop_r, prompt_tokens, completion_tokens)
+                            write_anthropic_sse_finish_ex(mut pending_sse, stop_r, stop_hit_str, prompt_tokens, completion_tokens)
                         } else {
-                            write_anthropic_sse_finish(mut out, stop_r, prompt_tokens, completion_tokens)
+                            write_anthropic_sse_finish_ex(mut out, stop_r, stop_hit_str, prompt_tokens, completion_tokens)
                         }
                     }
                 }
@@ -1877,6 +2078,9 @@ priv fn handle_exchange_pull(
                         prompt_tokens_est,
                         emit,
                         parser,
+                        stop_matcher,
+                        want_logprobs,
+                        lp_buf,
                         mon_output,
                         mon_reasoning,
                         mon_tools: [],
@@ -2146,17 +2350,27 @@ pub layer BasaltApp(web_dir: str): http.App needs {
                 }
                 json_response(200u16, format_trim_json(rep))
             }
+            ROUTE_APPLY_TEMPLATE => {
+                let info = basalt_blood.engine.Engine.info()
+                let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+                let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
+                let out_json = render_apply_template_json(req.body_bytes(), fmt, info.hytk_suffix, today) catch {
+                    err => return api_error_response(err)
+                }
+                json_response(200u16, move out_json)
+            }
             ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
                 let info = basalt_blood.engine.Engine.info()
                 let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+                let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
                 let parsed = match req.route_id {
-                    ROUTE_CHAT => parse_openai_chat(req.body_bytes(), info.model_id, fmt) catch {
+                    ROUTE_CHAT => parse_openai_chat_ex(req.body_bytes(), info.model_id, fmt, info.hytk_suffix, today) catch {
                         err => return api_error_response(err)
                     }
                     ROUTE_COMPLETIONS => parse_openai_completion(req.body_bytes(), info.model_id) catch {
                         err => return api_error_response(err)
                     }
-                    _ => parse_anthropic_messages(req.body_bytes(), info.model_id, fmt) catch {
+                    _ => parse_anthropic_messages_ex(req.body_bytes(), info.model_id, fmt, info.hytk_suffix, today) catch {
                         err => return api_error_response(err)
                     }
                 }

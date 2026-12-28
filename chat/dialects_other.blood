@@ -1,0 +1,1393 @@
+namespace basalt_blood.chat
+
+// ---------------------------------------------------------------------------
+// 1. Qwen3.5 / 3.6 / 3.8 (`serve/models/qwen.py` + `serve/chat_template.jinja`)
+// ---------------------------------------------------------------------------
+
+pub fn format_qwen_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let thinking_on: bool = match opts.enable_thinking {
+        .Some(false) => false
+        .Some(true) => true
+        .None => {
+            let e = opts.reasoning_effort.trim()
+            e != "off" && e != "none" && e != "disabled" && e != "false" && e != "no_think" && e != "minimal"
+        }
+    }
+    let reasoning_inst: str = if thinking_on {
+        let e = opts.reasoning_effort.trim()
+        if e == "low" {
+            "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+        } else if e == "medium" {
+            ""
+        } else {
+            "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+        }
+    } else {
+        ""
+    }
+
+    // Merge leading consecutive system/developer messages
+    let num_sys: u64 = 0u64
+    let merged_sys = std.bytes.Bytes.with_capacity(128u64)
+    while num_sys < messages.len() && (messages[num_sys].role == "system" || messages[num_sys].role == "developer") {
+        let s = messages[num_sys].content.trim()
+        if !s.is_empty() {
+            if merged_sys.len() > 0u64 { merged_sys.push_byte('\n') }
+            merged_sys.push_str(s)
+        }
+        num_sys += 1u64
+    }
+    let sys_str = merged_sys.to_str() ?? ""
+
+    if opts.tools.len() > 0u64 {
+        push_seg(mut segs, "<|im_start|>system\n", true)
+        if !reasoning_inst.is_empty() {
+            push_seg(mut segs, reasoning_inst, false)
+            push_seg(mut segs, "\n\n", false)
+        }
+        push_seg(mut segs, "# Tools\n\nYou have access to the following functions:\n\n<tools>", false)
+        for t in opts.tools {
+            push_seg(mut segs, "\n", false)
+            let tb = std.bytes.Bytes.with_capacity(256u64)
+            tb.push_str("{\"type\": \"function\", \"function\": {\"name\": ")
+            std.json.push_str(mut tb, t.name)
+            tb.push_str(", \"description\": ")
+            std.json.push_str(mut tb, t.description)
+            tb.push_str(", \"parameters\": ")
+            tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+            tb.push_str("}}")
+            push_seg(mut segs, tb.to_str() ?? "{}", false)
+        }
+        push_seg(mut segs, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>", false)
+        if !sys_str.is_empty() {
+            push_seg(mut segs, "\n\n", false)
+            push_seg(mut segs, sys_str, false)
+        }
+        push_seg(mut segs, "<|im_end|>\n", true)
+    } else if !sys_str.is_empty() || !reasoning_inst.is_empty() {
+        push_seg(mut segs, "<|im_start|>system\n", true)
+        if !reasoning_inst.is_empty() {
+            push_seg(mut segs, reasoning_inst, false)
+            if !sys_str.is_empty() { push_seg(mut segs, "\n\n", false) }
+        }
+        if !sys_str.is_empty() {
+            push_seg(mut segs, sys_str, false)
+        }
+        push_seg(mut segs, "<|im_end|>\n", true)
+    }
+
+    // Find last non-tool_response user query index for preserve_reasoning
+    let last_query: i64 = (messages.len().to_i64()) - 1i64
+    let multi_step = true
+    let rev = messages.len()
+    while rev > 0u64 && multi_step {
+        rev -= 1u64
+        if messages[rev].role == "user" {
+            let ct = messages[rev].content.trim()
+            if !(ct.starts_with("<tool_response>") && ct.ends_with("</tool_response>")) {
+                multi_step = false
+                last_query = rev.to_i64()
+            }
+        }
+    }
+
+    let order = compute_reordered_indices(messages)
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let mi = order[oi]
+        if mi < num_sys { oi += 1u64; continue }
+        let m = messages[mi]
+        let c_trim = m.content.trim()
+        if m.role == "user" {
+            push_seg(mut segs, "<|im_start|>user\n", true)
+            push_seg(mut segs, c_trim, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+            oi += 1u64
+        } else if m.role == "tool" {
+            push_seg(mut segs, "<|im_start|>user", true)
+            while oi < order.len() && messages[order[oi]].role == "tool" {
+                push_seg(mut segs, "\n<tool_response>\n", false)
+                push_seg(mut segs, messages[order[oi]].content.trim(), false)
+                push_seg(mut segs, "\n</tool_response>", false)
+                oi += 1u64
+            }
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else if m.role == "assistant" {
+            push_seg(mut segs, "<|im_start|>assistant\n", true)
+            let r_trim = m.reasoning.trim()
+            if opts.preserve_reasoning || mi.to_i64() > last_query {
+                push_seg(mut segs, "<think>\n", true)
+                push_seg(mut segs, r_trim, false)
+                push_seg(mut segs, "\n</think>\n\n", true)
+            }
+            push_seg(mut segs, c_trim, false)
+            for ti in 0u64..m.tool_calls.len() {
+                let tc = m.tool_calls[ti]
+                if ti == 0u64 {
+                    if !c_trim.is_empty() { push_seg(mut segs, "\n\n", false) }
+                } else {
+                    push_seg(mut segs, "\n", false)
+                }
+                push_seg(mut segs, "<tool_call>\n", true)
+                let body = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+                body.push_str("<function=")
+                body.push_str(tc.name)
+                body.push_str(">\n")
+                let _ = try {
+                    let cur = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                    if cur.kind()? is .Object {
+                        let oc = cur
+                        loop {
+                            let .Some(f) = oc.next_field()? else { break }
+                            let k = f.key_str()?
+                            body.push_str("<parameter=")
+                            body.push_str(k)
+                            body.push_str(">\n")
+                            match f.value.kind()? {
+                                .Str => body.push_str(f.value.as_str()?)
+                                _ => push_json_cursor_py(mut body, f.value, PyJsonStyle {})?
+                            }
+                            body.push_str("\n</parameter>\n")
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                body.push_str("</function>\n")
+                push_seg(mut segs, body.to_str() ?? "", false)
+                push_seg(mut segs, "</tool_call>", true)
+            }
+            push_seg(mut segs, "<|im_end|>\n", true)
+            oi += 1u64
+        } else {
+            push_seg(mut segs, "<|im_start|>user\n", true)
+            push_seg(mut segs, c_trim, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+            oi += 1u64
+        }
+    }
+
+    if opts.add_generation_prompt {
+        push_seg(mut segs, "<|im_start|>assistant\n", true)
+        if !thinking_on {
+            push_seg(mut segs, "<think>\n\n</think>\n\n", true)
+            if !opts.forced_opening.is_empty() {
+                push_forced_opening_segs(opts.forced_opening, mut segs)
+            }
+        } else {
+            push_seg(mut segs, "<think>\n", true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Gemma 4 (`serve/models/gemma4.py` + `gemma4_chat_template.jinja`)
+// ---------------------------------------------------------------------------
+
+priv fn push_gemma4_arg(mut out: std.bytes.Bytes, c: std.json.Cursor, escape_keys: bool) fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => out.push_str("null")
+        .Str => {
+            out.push_str("<|\"|>")
+            out.push_str(c.as_str()?)
+            out.push_str("<|\"|>")
+        }
+        .Bool => out.push_str(if c.as_bool()? { "true" } else { "false" })
+        .Number => out.push_bytes(c.raw()?)
+        .Array => {
+            out.push_byte('[')
+            let cur = c
+            let first = true
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if !first { out.push_byte(',') }
+                first = false
+                push_gemma4_arg(mut out, el, escape_keys)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let pairs: Vec<(str, str)> = []
+            let cur = c
+            loop {
+                let .Some(f) = cur.next_field()? else { break }
+                let k = f.key_str()?
+                let vb = std.bytes.Bytes.with_capacity(32u64)
+                push_gemma4_arg(mut vb, f.value, escape_keys)?
+                pairs.push((k, vb.to_str() ?? "null"))
+            }
+            for i in 1u64..pairs.len() {
+                let kp = pairs[i].0.clone()
+                let vp = pairs[i].1.clone()
+                let j = i
+                while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
+                    pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+                    j -= 1u64
+                }
+                pairs[j] = (kp, vp)
+            }
+            for i in 0u64..pairs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                if escape_keys {
+                    out.push_str("<|\"|>")
+                    out.push_str(pairs[i].0)
+                    out.push_str("<|\"|>")
+                } else {
+                    out.push_str(pairs[i].0)
+                }
+                out.push_byte(':')
+                out.push_str(pairs[i].1)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_gemma4_params(mut out: std.bytes.Bytes, props: std.json.Cursor) fails { std.json.Bad } {
+    let pairs: Vec<(str, str)> = []
+    let cur = props
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let k = f.key_str()?
+        let v = f.value
+        let vb = std.bytes.Bytes.with_capacity(64u64)
+        vb.push_byte('{')
+        let comma = false
+        if v.opt_str("description")? is .Some(d) {
+            if !d.is_empty() {
+                vb.push_str("description:<|\"|>")
+                vb.push_str(d)
+                vb.push_str("<|\"|>")
+                comma = true
+            }
+        }
+        let vtype = v.str_or("type", "")?
+        let vt_up = to_ascii_upper(vtype)
+        if vt_up == "STRING" {
+            if v.opt_field("enum")? is .Some(ec) {
+                if comma { vb.push_byte(',') }
+                vb.push_str("enum:")
+                push_gemma4_arg(mut vb, ec, true)?
+                comma = true
+            }
+        } else if vt_up == "OBJECT" {
+            if v.opt_field("properties")? is .Some(subp) {
+                if subp.kind()? is .Object {
+                    if comma { vb.push_byte(',') }
+                    vb.push_str("properties:{")
+                    push_gemma4_params(mut vb, subp)?
+                    vb.push_byte('}')
+                    comma = true
+                }
+            }
+            if v.opt_field("required")? is .Some(rc) {
+                if rc.kind()? is .Array {
+                    if comma { vb.push_byte(',') }
+                    vb.push_str("required:[")
+                    let rcur = rc
+                    let rf = true
+                    loop {
+                        let .Some(ri) = rcur.next_elem()? else { break }
+                        if !rf { vb.push_byte(',') }
+                        rf = false
+                        vb.push_str("<|\"|>")
+                        vb.push_str(ri.as_str()?)
+                        vb.push_str("<|\"|>")
+                    }
+                    vb.push_byte(']')
+                    comma = true
+                }
+            }
+        }
+        if comma { vb.push_byte(',') }
+        vb.push_str("type:<|\"|>")
+        vb.push_str(vt_up)
+        vb.push_str("<|\"|>}")
+        pairs.push((k, vb.to_str() ?? "{}"))
+    }
+    for i in 1u64..pairs.len() {
+        let kp = pairs[i].0.clone()
+        let vp = pairs[i].1.clone()
+        let j = i
+        while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
+            pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+            j -= 1u64
+        }
+        pairs[j] = (kp, vp)
+    }
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(pairs[i].0)
+        out.push_byte(':')
+        out.push_str(pairs[i].1)
+    }
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32u8 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn push_gemma4_decl(mut out: std.bytes.Bytes, t: ToolDef) {
+    out.push_str("declaration:")
+    out.push_str(t.name)
+    out.push_str("{description:<|\"|>")
+    out.push_str(t.description)
+    out.push_str("<|\"|>")
+    let raw_p = t.parameters_json.trim()
+    if !raw_p.is_empty() && raw_p != "{}" {
+        let _ = try {
+            let pcur = std.json.Cursor.new(raw_p)
+            if pcur.kind()? is .Object {
+                out.push_str(",parameters:{")
+                if pcur.opt_field("properties")? is .Some(props) {
+                    if props.kind()? is .Object {
+                        out.push_str("properties:{")
+                        push_gemma4_params(mut out, props)?
+                        out.push_str("},")
+                    }
+                }
+                if pcur.opt_field("required")? is .Some(reqc) {
+                    if reqc.kind()? is .Array {
+                        out.push_str("required:[")
+                        let rcur = reqc
+                        let rf = true
+                        loop {
+                            let .Some(ri) = rcur.next_elem()? else { break }
+                            if !rf { out.push_byte(',') }
+                            rf = false
+                            out.push_str("<|\"|>")
+                            out.push_str(ri.as_str()?)
+                            out.push_str("<|\"|>")
+                        }
+                        out.push_str("],")
+                    }
+                }
+                if pcur.opt_str("type")? is .Some(pt) {
+                    out.push_str("type:<|\"|>")
+                    out.push_str(to_ascii_upper(pt))
+                    out.push_str("<|\"|>}")
+                }
+                true
+            } else {
+                false
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn strip_gemma4_thinking(text: str) -> str {
+    let parts = text.split("<channel|>")
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for part in parts {
+        if (try part.find("<|channel>")).ok() is .Some(p) {
+            let pb: [u8] = part
+            out.push_bytes(pb[0u64..p])
+        } else {
+            out.push_str(part)
+        }
+    }
+    (out.to_str() ?? text.clone()).trim()
+}
+
+/// Renders Gemma 4 chat messages matching `gemma4_chat_template.jinja` and `serve/models/gemma4.py`.
+pub fn format_gemma4_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let enable_thinking = match opts.enable_thinking {
+        .Some(false) => false
+        _ => true
+    }
+    push_seg(mut segs, "<bos>", true)
+    let has_lead_sys = messages.len() > 0u64 && (messages[0u64].role == "system" || messages[0u64].role == "developer")
+    let prev_msg_type = ""
+    let loop_start: u64 = 0u64
+
+    if enable_thinking || opts.tools.len() > 0u64 || has_lead_sys {
+        push_seg(mut segs, "<|turn>system\n", true)
+        if enable_thinking {
+            push_seg(mut segs, "<|think|>\n", true)
+            prev_msg_type = "think"
+        }
+        if has_lead_sys {
+            push_seg(mut segs, messages[0u64].content.trim(), false)
+            loop_start = 1u64
+        }
+        for t in opts.tools {
+            let db = std.bytes.Bytes.with_capacity(256u64)
+            push_gemma4_decl(mut db, t)
+            push_seg(mut segs, "<|tool>", true)
+            push_seg(mut segs, (db.to_str() ?? "").trim(), false)
+            push_seg(mut segs, "<tool|>", true)
+            prev_msg_type = "tool"
+        }
+        push_seg(mut segs, "<turn|>\n", true)
+    }
+
+    let order = compute_reordered_indices(messages)
+    let loop_order: Vec<u64> = []
+    for idx in order {
+        if idx >= loop_start { loop_order.push(idx) }
+    }
+    let last_user: i64 = -1i64
+    for li in 0u64..loop_order.len() {
+        if messages[loop_order[li]].role == "user" { last_user = li.to_i64() }
+    }
+    let prev_non_tool_role = ""
+    for li in 0u64..loop_order.len() {
+        let m = messages[loop_order[li]]
+        if m.role == "tool" { continue }
+        prev_msg_type = ""
+        let role = if m.role == "assistant" { "model" } else { m.role.clone() }
+        let cont_model = role == "model" && prev_non_tool_role == "assistant"
+        if !cont_model {
+            push_seg(mut segs, "<|turn>", true)
+            push_seg(mut segs, role, false)
+            push_seg(mut segs, "\n", true)
+        }
+        let gate = li.to_i64() > last_user || (opts.preserve_reasoning && m.tool_calls.len() > 0u64)
+        if !m.reasoning.is_empty() && gate {
+            push_seg(mut segs, "<|channel>thought\n", true)
+            push_seg(mut segs, m.reasoning, false)
+            push_seg(mut segs, "\n<channel|>", true)
+        }
+        for tc in m.tool_calls {
+            let cb = std.bytes.Bytes.with_capacity(128u64)
+            cb.push_str("call:")
+            cb.push_str(tc.name)
+            cb.push_byte('{')
+            let _ = try {
+                let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                if ac.kind()? is .Object {
+                    let pairs: Vec<(str, str)> = []
+                    let cur = ac
+                    loop {
+                        let .Some(f) = cur.next_field()? else { break }
+                        let k = f.key_str()?
+                        let vb = std.bytes.Bytes.with_capacity(32u64)
+                        push_gemma4_arg(mut vb, f.value, false)?
+                        pairs.push((k, vb.to_str() ?? "null"))
+                    }
+                    for i in 1u64..pairs.len() {
+                        let kp = pairs[i].0.clone()
+                        let vp = pairs[i].1.clone()
+                        let j = i
+                        while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
+                            pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+                            j -= 1u64
+                        }
+                        pairs[j] = (kp, vp)
+                    }
+                    for i in 0u64..pairs.len() {
+                        if i > 0u64 { cb.push_byte(',') }
+                        cb.push_str(pairs[i].0)
+                        cb.push_byte(':')
+                        cb.push_str(pairs[i].1)
+                    }
+                    true
+                } else {
+                    false
+                }
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            cb.push_byte('}')
+            push_seg(mut segs, "<|tool_call>", true)
+            push_seg(mut segs, cb.to_str() ?? "", false)
+            push_seg(mut segs, "<tool_call|>", true)
+            prev_msg_type = "tool_call"
+        }
+        let tr_out = false
+        if m.tool_calls.len() > 0u64 {
+            let k = li + 1u64
+            let run_idx: u64 = 0u64
+            while k < loop_order.len() && messages[loop_order[k]].role == "tool" {
+                let follow = messages[loop_order[k]]
+                let tname = if !follow.name.is_empty() {
+                    follow.name.clone()
+                } else {
+                    let matched = for tc in m.tool_calls {
+                        if !tc.id.is_empty() && tc.id == follow.tool_call_id { break tc.name.clone() }
+                    } else {
+                        if run_idx < m.tool_calls.len() { m.tool_calls[run_idx].name.clone() } else { "unknown" }
+                    }
+                    matched
+                }
+                let rb = std.bytes.Bytes.with_capacity(follow.content.len() + 64u64)
+                rb.push_str("response:")
+                rb.push_str(tname)
+                rb.push_str("{value:<|\"|>")
+                rb.push_str(follow.content)
+                rb.push_str("<|\"|>}")
+                push_seg(mut segs, "<|tool_response>", true)
+                push_seg(mut segs, rb.to_str() ?? "", false)
+                push_seg(mut segs, "<tool_response|>", true)
+                tr_out = true
+                prev_msg_type = "tool_response"
+                run_idx += 1u64
+                k += 1u64
+            }
+        }
+        let body_text = if role == "model" { strip_gemma4_thinking(m.content) } else { m.content.trim() }
+        if !body_text.is_empty() {
+            push_seg(mut segs, body_text, false)
+        }
+        let next_nt_role = ""
+        for j in (li + 1u64)..loop_order.len() {
+            if messages[loop_order[j]].role != "tool" {
+                next_nt_role = messages[loop_order[j]].role.clone()
+                break
+            }
+        }
+        let continues = role == "model" && next_nt_role == "assistant" && (m.tool_calls.len() == 0u64 || tr_out)
+        if prev_msg_type == "tool_call" && !tr_out {
+            push_seg(mut segs, "<|tool_response>", true)
+        } else if continues {
+            ()
+        } else if !(tr_out && body_text.is_empty() && next_nt_role.is_empty()) {
+            push_seg(mut segs, "<turn|>\n", true)
+        }
+        prev_non_tool_role = m.role.clone()
+    }
+
+    if opts.add_generation_prompt {
+        if prev_msg_type != "tool_response" && prev_msg_type != "tool_call" {
+            push_seg(mut segs, "<|turn>model\n", true)
+            if !enable_thinking {
+                push_seg(mut segs, "<|channel>thought\n<channel|>", true)
+            }
+        } else if prev_msg_type == "tool_response" && enable_thinking {
+            push_seg(mut segs, "<|channel>thought\n", true)
+        }
+        if !opts.forced_opening.is_empty() {
+            push_forced_opening_segs(opts.forced_opening, mut segs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. DeepSeek-V4.1 (`serve/models/deepseek41.py` + `deepseek41_encoding.py`)
+// ---------------------------------------------------------------------------
+
+priv const DS41_BOS: str = "<｜begin▁of▁sentence｜>"
+priv const DS41_EOS: str = "<｜end▁of▁sentence｜>"
+priv const DS41_SYS: str = "<｜System｜>"
+priv const DS41_USER: str = "<｜User｜>"
+priv const DS41_ASST: str = "<｜Assistant｜>"
+priv const DS41_DSML: str = "｜DSML｜"
+
+priv fn ds41_effort_budget(reasoning_effort: str) -> i64 {
+    let e = reasoning_effort.trim()
+    if e == "low" { return 50i64 }
+    if e == "max" || e == "xhigh" || e == "maximum" { return 100i64 }
+    if e.is_empty() || e == "medium" || e == "high" { return 75i64 }
+    if (try std.num.parse_i64(e)).ok() is .Some(n) {
+        if n >= 1i64 && n <= 100i64 { return n }
+    }
+    75i64
+}
+
+/// Renders DeepSeek-V4.1 chat messages matching `deepseek41_encoding.py`.
+pub fn format_deepseek41_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let thinking_on = match opts.enable_thinking {
+        .Some(false) => false
+        _ => opts.reasoning_effort.trim() != "off" && opts.reasoning_effort.trim() != "none"
+    }
+    let has_tools = opts.tools.len() > 0u64
+    let drop_thinking = !opts.preserve_reasoning && !has_tools
+    let order = compute_reordered_indices(messages)
+
+    push_seg(mut segs, DS41_BOS, true)
+    let eff_budget = ds41_effort_budget(opts.reasoning_effort)
+    let eff_prefix = if thinking_on {
+        "Reasoning Effort: $eff_budget (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+    } else {
+        ""
+    }
+    let has_lead_sys = order.len() > 0u64 && messages[order[0u64]].role == "system"
+    let start_oi: u64 = 0u64
+    if !eff_prefix.is_empty() || has_lead_sys || has_tools {
+        push_seg(mut segs, DS41_SYS, true)
+        if !eff_prefix.is_empty() { push_seg(mut segs, eff_prefix, false) }
+        if has_lead_sys {
+            push_seg(mut segs, messages[order[0u64]].content, false)
+            start_oi = 1u64
+        }
+        if has_tools {
+            if has_lead_sys || !eff_prefix.is_empty() { push_seg(mut segs, "\n\n", false) }
+            push_seg(mut segs, "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$$PARAMETER_NAME\" string=\"true|false\">$$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n", false)
+            for ti in 0u64..opts.tools.len() {
+                if ti > 0u64 { push_seg(mut segs, "\n", false) }
+                let t = opts.tools[ti]
+                let tb = std.bytes.Bytes.with_capacity(256u64)
+                tb.push_str("{\"name\": ")
+                std.json.push_str(mut tb, t.name)
+                tb.push_str(", \"description\": ")
+                std.json.push_str(mut tb, t.description)
+                tb.push_str(", \"parameters\": ")
+                tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+                tb.push_byte('}')
+                push_seg(mut segs, tb.to_str() ?? "{}", false)
+            }
+            push_seg(mut segs, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n", false)
+        }
+    }
+
+    // Find last user / mid-system turn index
+    let last_user_oi: i64 = -1i64
+    for oi in start_oi..order.len() {
+        let r = messages[order[oi]].role
+        if r == "user" || (r == "system" && oi > start_oi) {
+            last_user_oi = oi.to_i64()
+        }
+    }
+
+    let oi = start_oi
+    while oi < order.len() {
+        let m = messages[order[oi]]
+        if m.role == "system" || m.role == "developer" {
+            push_seg(mut segs, DS41_SYS, true)
+            push_seg(mut segs, m.content, false)
+            let next_is_asst = oi + 1u64 < order.len() && messages[order[oi + 1u64]].role == "assistant"
+            if oi + 1u64 == order.len() || next_is_asst {
+                push_seg(mut segs, DS41_ASST, true)
+                push_seg(mut segs, if thinking_on && (!drop_thinking || oi.to_i64() >= last_user_oi) { "<think>" } else { "</think>" }, true)
+            }
+            oi += 1u64
+        } else if m.role == "user" || m.role == "tool" {
+            // Merge consecutive user and tool messages into one `<｜User｜>` turn
+            push_seg(mut segs, DS41_USER, true)
+            let first_part = true
+            while oi < order.len() && (messages[order[oi]].role == "user" || messages[order[oi]].role == "tool") {
+                if !first_part { push_seg(mut segs, "\n\n", false) }
+                first_part = false
+                let um = messages[order[oi]]
+                if um.role == "tool" {
+                    push_seg(mut segs, "<tool_result>", false)
+                    push_seg(mut segs, um.content, false)
+                    push_seg(mut segs, "</tool_result>", false)
+                } else {
+                    push_seg(mut segs, um.content, false)
+                }
+                oi += 1u64
+            }
+            let next_is_asst = oi < order.len() && messages[order[oi]].role == "assistant"
+            if oi == order.len() || next_is_asst {
+                if opts.add_generation_prompt || next_is_asst {
+                    push_seg(mut segs, DS41_ASST, true)
+                    let prev_oi = (oi - 1u64).to_i64()
+                    push_seg(mut segs, if thinking_on && (!drop_thinking || prev_oi >= last_user_oi) { "<think>" } else { "</think>" }, true)
+                }
+            }
+        } else if m.role == "assistant" {
+            if thinking_on && (!drop_thinking || oi.to_i64() > last_user_oi) {
+                push_seg(mut segs, m.reasoning, false)
+                push_seg(mut segs, "</think>", true)
+            }
+            push_seg(mut segs, m.content, false)
+            if m.tool_calls.len() > 0u64 {
+                push_seg(mut segs, "\n\n<$DS41_DSML calls>\n", false)
+                for ti in 0u64..m.tool_calls.len() {
+                    let tc = m.tool_calls[ti]
+                    if ti > 0u64 { push_seg(mut segs, "\n", false) }
+                    let tb = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+                    tb.push_str("<$DS41_DSML invoke name=\"")
+                    tb.push_str(tc.name)
+                    tb.push_str("\">\n")
+                    let _ = try {
+                        let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                        if ac.kind()? is .Object {
+                            let oc = ac
+                            let pfirst = true
+                            loop {
+                                let .Some(f) = oc.next_field()? else { break }
+                                if !pfirst { tb.push_byte('\n') }
+                                pfirst = false
+                                let k = f.key_str()?
+                                let is_s = f.value.kind()? is .Str
+                                tb.push_str("<$DS41_DSML parameter name=\"")
+                                tb.push_str(k)
+                                tb.push_str(if is_s { "\" string=\"true\">" } else { "\" string=\"false\">" })
+                                if is_s { tb.push_str(f.value.as_str()?) } else { push_json_cursor_py(mut tb, f.value, PyJsonStyle {})? }
+                                tb.push_str("</$DS41_DSML parameter>")
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    tb.push_str("\n</$DS41_DSML invoke>")
+                    push_seg(mut segs, tb.to_str() ?? "", false)
+                }
+                push_seg(mut segs, "\n</$DS41_DSML calls>", false)
+            }
+            push_seg(mut segs, DS41_EOS, true)
+            oi += 1u64
+        } else {
+            oi += 1u64
+        }
+    }
+
+    if !opts.forced_opening.is_empty() {
+        push_forced_opening_segs(opts.forced_opening, mut segs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. GLM-5.3-Flash (`serve/models/glm5next.py` + `glm5next_chat_template.jinja`)
+// ---------------------------------------------------------------------------
+
+pub fn format_glm5next_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let e = opts.reasoning_effort.trim()
+    let eff_cap: str = if e == "low" || e == "minimal" || e == "none" || e == "off" {
+        "Low"
+    } else if e == "high" || e == "medium" {
+        "High"
+    } else {
+        "Max"
+    }
+    let clear_thinking = !opts.preserve_reasoning
+    push_seg(mut segs, "[gMASK]<sop>", true)
+    push_seg(mut segs, "<|system|>", true)
+    push_seg(mut segs, "Reasoning Effort: $eff_cap", false)
+
+    if opts.tools.len() > 0u64 {
+        push_seg(mut segs, "<|system|>", true)
+        push_seg(mut segs, "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
+        for t in opts.tools {
+            let tb = std.bytes.Bytes.with_capacity(256u64)
+            tb.push_str("{\"name\": ")
+            std.json.push_str(mut tb, t.name)
+            tb.push_str(", \"description\": ")
+            std.json.push_str(mut tb, t.description)
+            tb.push_str(", \"parameters\": ")
+            tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+            tb.push_str("}\n")
+            push_seg(mut segs, tb.to_str() ?? "{}\n", false)
+        }
+        push_seg(mut segs, "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>", false)
+    }
+
+    let order = compute_reordered_indices(messages)
+    let last_user: i64 = -1i64
+    for oi in 0u64..order.len() {
+        if messages[order[oi]].role == "user" { last_user = oi.to_i64() }
+    }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let m = messages[order[oi]]
+        if m.role == "system" || m.role == "developer" {
+            push_seg(mut segs, "<|system|>", true)
+            push_seg(mut segs, m.content, false)
+            oi += 1u64
+        } else if m.role == "user" {
+            push_seg(mut segs, "<|user|>", true)
+            push_seg(mut segs, m.content, false)
+            oi += 1u64
+        } else if m.role == "assistant" {
+            push_seg(mut segs, "<|assistant|>", true)
+            if (!clear_thinking || oi.to_i64() > last_user) && !m.reasoning.is_empty() {
+                push_seg(mut segs, "<think>", true)
+                push_seg(mut segs, m.reasoning, false)
+                push_seg(mut segs, "</think>", true)
+            } else {
+                push_seg(mut segs, "<think></think>", true)
+            }
+            let ct = m.content.trim()
+            if !ct.is_empty() { push_seg(mut segs, ct, false) }
+            for tc in m.tool_calls {
+                push_seg(mut segs, "<tool_call>", true)
+                push_seg(mut segs, tc.name, false)
+                let _ = try {
+                    let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                    if ac.kind()? is .Object {
+                        let oc = ac
+                        loop {
+                            let .Some(f) = oc.next_field()? else { break }
+                            let k = f.key_str()?
+                            push_seg(mut segs, "<arg_key>", true)
+                            push_seg(mut segs, k, false)
+                            push_seg(mut segs, "</arg_key><arg_value>", true)
+                            if f.value.kind()? is .Str {
+                                push_seg(mut segs, f.value.as_str()?, false)
+                            } else {
+                                let vb = std.bytes.Bytes.with_capacity(32u64)
+                                push_json_cursor_py(mut vb, f.value, PyJsonStyle {})?
+                                push_seg(mut segs, vb.to_str() ?? "null", false)
+                            }
+                            push_seg(mut segs, "</arg_value>", true)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                push_seg(mut segs, "</tool_call>", true)
+            }
+            oi += 1u64
+        } else if m.role == "tool" {
+            push_seg(mut segs, "<|observation|>", true)
+            while oi < order.len() && messages[order[oi]].role == "tool" {
+                push_seg(mut segs, "<tool_response>", true)
+                push_seg(mut segs, messages[order[oi]].content, false)
+                push_seg(mut segs, "</tool_response>", true)
+                oi += 1u64
+            }
+        } else {
+            oi += 1u64
+        }
+    }
+
+    if opts.add_generation_prompt {
+        push_seg(mut segs, "<|assistant|><think>", true)
+        if !opts.forced_opening.is_empty() {
+            push_forced_opening_segs(opts.forced_opening, mut segs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hy4-flash (`serve/models/hy4flash.py` + `hy4_flash_chat_template.jinja`)
+// ---------------------------------------------------------------------------
+
+pub fn format_hy4flash_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let sfx = if opts.hytk_suffix.is_empty() { ":opensource" } else { opts.hytk_suffix }
+    let hy_start = "<｜hy_start${sfx}｜>"
+    let hy_mid = "<｜hy_middle${sfx}｜>"
+    let hy_end = "<｜hy_end${sfx}｜>"
+    let rm_tok = "<｜reasoning_mode${sfx}｜>"
+    let th_open = "<think${sfx}>"
+    let th_close = "</think${sfx}>"
+    let tcs_open = "<tool_calls${sfx}>"
+    let tcs_close = "</tool_calls${sfx}>"
+    let tc_open = "<tool_call${sfx}>"
+    let tc_close = "</tool_call${sfx}>"
+    let ak_open = "<arg_key${sfx}>"
+    let ak_close = "</arg_key${sfx}>"
+    let av_open = "<arg_value${sfx}>"
+    let av_close = "</arg_value${sfx}>"
+    let tr_open = "<tool_response${sfx}>"
+    let tr_close = "</tool_response${sfx}>"
+
+    let eff = match opts.enable_thinking {
+        .Some(false) => "no_think"
+        _ => {
+            let e = opts.reasoning_effort.trim()
+            if e == "max" || e == "xhigh" || e == "maximum" { "max" }
+            else if e == "none" || e == "off" || e == "no_think" || e == "disabled" || e == "false" { "no_think" }
+            else { "high" }
+        }
+    }
+    let has_lead_sys = messages.len() > 0u64 && (messages[0u64].role == "system" || messages[0u64].role == "developer")
+
+    if !has_lead_sys {
+        push_seg(mut segs, hy_start, true)
+        push_seg(mut segs, "system", false)
+        push_seg(mut segs, hy_mid, true)
+        if opts.tools.len() > 0u64 {
+            push_seg(mut segs, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
+            for ti in 0u64..opts.tools.len() {
+                if ti > 0u64 { push_seg(mut segs, "\n", false) }
+                let t = opts.tools[ti]
+                let tb = std.bytes.Bytes.with_capacity(256u64)
+                tb.push_str("{\"name\": ")
+                std.json.push_str(mut tb, t.name)
+                tb.push_str(", \"description\": ")
+                std.json.push_str(mut tb, t.description)
+                tb.push_str(", \"parameters\": ")
+                tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+                tb.push_byte('}')
+                push_seg(mut segs, tb.to_str() ?? "{}", false)
+            }
+            push_seg(mut segs, "\n</tools>\n\nFor function call returns, you should first print $tcs_open\nFor each function call, you should return object like:\n$tc_open{function-name}$ak_open{arg-key-1}$ak_close$av_open{arg-value-1}$av_close$ak_open{arg-key-2}$ak_close$av_open{arg-value-2}$av_close...$tc_close\nAt the end of function call returns, you should print $tcs_close", false)
+        }
+        push_seg(mut segs, rm_tok, true)
+        push_seg(mut segs, "reasoning_effort:$eff", false)
+        push_seg(mut segs, hy_end, true)
+    }
+
+    let order = compute_reordered_indices(messages)
+    let last_user: i64 = -1i64
+    for oi in 0u64..order.len() {
+        if messages[order[oi]].role == "user" { last_user = oi.to_i64() }
+    }
+    let last_is_asst = false
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let m = messages[order[oi]]
+        if m.role == "system" || m.role == "developer" {
+            push_seg(mut segs, hy_start, true)
+            push_seg(mut segs, "system", false)
+            push_seg(mut segs, hy_mid, true)
+            if oi == 0u64 {
+                if opts.tools.len() > 0u64 {
+                    push_seg(mut segs, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
+                    for ti in 0u64..opts.tools.len() {
+                        if ti > 0u64 { push_seg(mut segs, "\n", false) }
+                        let t = opts.tools[ti]
+                        let tb = std.bytes.Bytes.with_capacity(256u64)
+                        tb.push_str("{\"name\": ")
+                        std.json.push_str(mut tb, t.name)
+                        tb.push_str(", \"description\": ")
+                        std.json.push_str(mut tb, t.description)
+                        tb.push_str(", \"parameters\": ")
+                        tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+                        tb.push_byte('}')
+                        push_seg(mut segs, tb.to_str() ?? "{}", false)
+                    }
+                    push_seg(mut segs, "\n</tools>\n\nFor function call returns, you should first print $tcs_open\nFor each function call, you should return object like:\n$tc_open{function-name}$ak_open{arg-key-1}$ak_close$av_open{arg-value-1}$av_close$ak_open{arg-key-2}$ak_close$av_open{arg-value-2}$av_close...$tc_close\nAt the end of function call returns, you should print $tcs_close", false)
+                    if !m.content.is_empty() { push_seg(mut segs, "\n\n", false) }
+                }
+                push_seg(mut segs, m.content, false)
+                push_seg(mut segs, rm_tok, true)
+                push_seg(mut segs, "reasoning_effort:$eff", false)
+            } else {
+                push_seg(mut segs, m.content, false)
+            }
+            push_seg(mut segs, hy_end, true)
+            last_is_asst = false
+            oi += 1u64
+        } else if m.role == "user" {
+            push_seg(mut segs, hy_start, true)
+            push_seg(mut segs, "user", false)
+            push_seg(mut segs, hy_mid, true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, hy_end, true)
+            last_is_asst = false
+            oi += 1u64
+        } else if m.role == "assistant" {
+            push_seg(mut segs, hy_start, true)
+            push_seg(mut segs, "assistant", false)
+            push_seg(mut segs, hy_mid, true)
+            push_seg(mut segs, th_open, true)
+            if eff != "no_think" && (opts.preserve_reasoning || oi.to_i64() > last_user) && !m.reasoning.is_empty() {
+                push_seg(mut segs, m.reasoning, false)
+            }
+            push_seg(mut segs, th_close, true)
+            push_seg(mut segs, m.content, false)
+            if m.tool_calls.len() > 0u64 {
+                push_seg(mut segs, tcs_open, true)
+                for tc in m.tool_calls {
+                    push_seg(mut segs, tc_open, true)
+                    push_seg(mut segs, tc.name, false)
+                    let _ = try {
+                        let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                        if ac.kind()? is .Object {
+                            let oc = ac
+                            loop {
+                                let .Some(f) = oc.next_field()? else { break }
+                                let k = f.key_str()?
+                                push_seg(mut segs, ak_open, true)
+                                push_seg(mut segs, k, false)
+                                push_seg(mut segs, ak_close, true)
+                                push_seg(mut segs, av_open, true)
+                                if f.value.kind()? is .Str {
+                                    push_seg(mut segs, f.value.as_str()?, false)
+                                } else {
+                                    let vb = std.bytes.Bytes.with_capacity(32u64)
+                                    push_json_cursor_py(mut vb, f.value, PyJsonStyle {})?
+                                    push_seg(mut segs, vb.to_str() ?? "null", false)
+                                }
+                                push_seg(mut segs, av_close, true)
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    push_seg(mut segs, tc_close, true)
+                }
+                push_seg(mut segs, tcs_close, true)
+            }
+            push_seg(mut segs, hy_end, true)
+            last_is_asst = true
+            oi += 1u64
+        } else if m.role == "tool" {
+            push_seg(mut segs, hy_start, true)
+            push_seg(mut segs, "tool", false)
+            push_seg(mut segs, hy_mid, true)
+            while oi < order.len() && messages[order[oi]].role == "tool" {
+                push_seg(mut segs, tr_open, true)
+                push_seg(mut segs, messages[order[oi]].content, false)
+                push_seg(mut segs, tr_close, true)
+                oi += 1u64
+            }
+            push_seg(mut segs, hy_end, true)
+            last_is_asst = false
+        } else {
+            oi += 1u64
+        }
+    }
+
+    if opts.add_generation_prompt && !last_is_asst {
+        push_seg(mut segs, hy_start, true)
+        push_seg(mut segs, "assistant", false)
+        push_seg(mut segs, hy_mid, true)
+        push_seg(mut segs, th_open, true)
+        if eff == "no_think" {
+            push_seg(mut segs, th_close, true)
+        }
+        if !opts.forced_opening.is_empty() {
+            push_forced_opening_segs(opts.forced_opening, mut segs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Inkling 2 Mini (`serve/models/inkling2.py` + `inkling2_chat_template.jinja`)
+// ---------------------------------------------------------------------------
+
+priv fn inkling2_effort_str(enable_thinking: Option<bool>, reasoning_effort: str) -> str {
+    if enable_thinking is .Some(false) { return "0" }
+    let e = reasoning_effort.trim()
+    if e == "none" || e == "off" || e == "disabled" || e == "false" || e == "no_think" { return "0" }
+    if e == "minimal" { return "0.1" }
+    if e == "low" { return "0.2" }
+    if e == "medium" { return "0.7" }
+    if e.is_empty() || e == "high" { return "0.9" }
+    if e == "xhigh" || e == "max" || e == "maximum" { return "0.99" }
+    if (try std.num.parse_i64(e)).ok() is .Some(n) {
+        let clamped = if n < 0i64 { 0i64 } else if n > 99i64 { 99i64 } else { n }
+        if clamped == 0i64 { return "0" }
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        out.push_str("0.")
+        if clamped < 10i64 { out.push_byte('0') }
+        out.push_i64(clamped)
+        return out.to_str() ?? "0.9"
+    }
+    "0.9"
+}
+
+pub fn format_inkling2_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    if opts.tools.len() > 0u64 {
+        let specs = std.bytes.Bytes.with_capacity(512u64)
+        specs.push_byte('[')
+        for i in 0u64..opts.tools.len() {
+            let t = opts.tools[i]
+            if i > 0u64 { specs.push_byte(',') }
+            specs.push_str("{\"description\":")
+            std.json.push_str(mut specs, t.description)
+            specs.push_str(",\"name\":")
+            std.json.push_str(mut specs, t.name)
+            specs.push_str(",\"parameters\":")
+            specs.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle { sort_keys: true, spaced: false }))
+            specs.push_str(",\"type\":\"function\"}")
+        }
+        specs.push_byte(']')
+        push_seg(mut segs, "<|message_system|>", true)
+        push_seg(mut segs, "tool_declare", false)
+        push_seg(mut segs, "<|content_xml|>", true)
+        push_seg(mut segs, specs.to_str() ?? "[]", false)
+        push_seg(mut segs, "<|end_message|>", true)
+    }
+
+    let eff_num = inkling2_effort_str(opts.enable_thinking, opts.reasoning_effort)
+    let effort_emitted = false
+    let order = compute_reordered_indices(messages)
+    let prev_calls: Vec<HistoryToolCall> = []
+    let tool_run: u64 = 0u64
+    for oi in 0u64..order.len() {
+        let m = messages[order[oi]]
+        let role = if m.role == "developer" { "system" } else { m.role.clone() }
+        if !effort_emitted && role != "system" {
+            push_seg(mut segs, "<|message_system|><|content_text|>", true)
+            push_seg(mut segs, "Thinking effort level: $eff_num", false)
+            push_seg(mut segs, "<|end_message|>", true)
+            effort_emitted = true
+        }
+        if role == "system" {
+            tool_run = 0u64
+            push_seg(mut segs, "<|message_system|><|content_text|>", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|end_message|>", true)
+        } else if role == "user" {
+            tool_run = 0u64
+            push_seg(mut segs, "<|message_user|><|content_text|>", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|end_message|>", true)
+        } else if role == "tool" {
+            let tname = if !m.name.is_empty() {
+                m.name.clone()
+            } else if !m.tool_call_id.is_empty() {
+                let matched = for j in 0u64..messages.len() {
+                    let f = for tc in messages[j].tool_calls {
+                        if tc.id == m.tool_call_id { break tc.name.clone() }
+                    } else { "" }
+                    if !f.is_empty() { break f }
+                } else { "" }
+                matched
+            } else if tool_run < prev_calls.len() {
+                prev_calls[tool_run].name.clone()
+            } else {
+                ""
+            }
+            tool_run += 1u64
+            push_seg(mut segs, "<|message_tool|>", true)
+            if !tname.is_empty() { push_seg(mut segs, tname, false) }
+            push_seg(mut segs, "<|content_text|>", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|end_message|>", true)
+        } else if role == "assistant" {
+            prev_calls = []
+            for tc in m.tool_calls {
+                prev_calls.push(HistoryToolCall { id: tc.id.clone(), name: tc.name.clone(), arguments_json: tc.arguments_json.clone() })
+            }
+            tool_run = 0u64
+            if !m.reasoning.is_empty() {
+                push_seg(mut segs, "<|message_model|>", true)
+                if !m.name.is_empty() { push_seg(mut segs, m.name, false) }
+                push_seg(mut segs, "<|content_thinking|>", true)
+                push_seg(mut segs, m.reasoning, false)
+                push_seg(mut segs, "<|end_message|>", true)
+            }
+            if !m.content.is_empty() || (m.tool_calls.len() == 0u64 && m.reasoning.is_empty()) {
+                push_seg(mut segs, "<|message_model|>", true)
+                if !m.name.is_empty() { push_seg(mut segs, m.name, false) }
+                push_seg(mut segs, "<|content_text|>", true)
+                push_seg(mut segs, m.content, false)
+                push_seg(mut segs, "<|end_message|>", true)
+            }
+            for tc in m.tool_calls {
+                push_seg(mut segs, "<|message_model|>", true)
+                push_seg(mut segs, tc.name, false)
+                push_seg(mut segs, "<|content_invoke_tool_json|>", true)
+                let jb = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+                jb.push_str("{\"name\":")
+                std.json.push_str(mut jb, tc.name)
+                jb.push_str(",\"args\":")
+                jb.push_str(format_json_py(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json }, PyJsonStyle { sort_keys: true, spaced: false }))
+                jb.push_byte('}')
+                push_seg(mut segs, jb.to_str() ?? "{}", false)
+                push_seg(mut segs, "<|end_message|>", true)
+            }
+            push_seg(mut segs, "<|content_model_end_sampling|>", true)
+        }
+    }
+    if !effort_emitted {
+        push_seg(mut segs, "<|message_system|><|content_text|>", true)
+        push_seg(mut segs, "Thinking effort level: $eff_num", false)
+        push_seg(mut segs, "<|end_message|>", true)
+    }
+    if !opts.forced_opening.is_empty() {
+        push_forced_opening_segs(opts.forced_opening, mut segs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. ERNIE-5.5-Flash (`serve/models/ernie55.py`)
+// ---------------------------------------------------------------------------
+
+pub fn format_ernie55_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let thinking_off = match opts.enable_thinking {
+        .Some(false) => true
+        _ => {
+            let e = opts.reasoning_effort.trim()
+            e == "off" || e == "none" || e == "disabled" || e == "false" || e == "no_think"
+        }
+    }
+    let effort = {
+        let e = opts.reasoning_effort.trim()
+        if e == "low" || e == "minimal" { "low" }
+        else if e == "medium" { "medium" }
+        else { "high" }
+    }
+
+    push_seg(mut segs, "<|ERNIE_MASK|><|ernie:im_start|>", true)
+    push_seg(mut segs, "system\n", false)
+    if messages.len() > 0u64 && (messages[0u64].role == "system" || messages[0u64].role == "developer") {
+        push_seg(mut segs, "<ernie:system_setting>", true)
+        push_seg(mut segs, "\n", false)
+        push_seg(mut segs, messages[0u64].content, false)
+        push_seg(mut segs, "\n", false)
+        push_seg(mut segs, "</ernie:system_setting>", true)
+        push_seg(mut segs, "\n", false)
+    }
+    push_seg(mut segs, "<ernie:global_setting>", true)
+    if !thinking_off {
+        push_seg(mut segs, "\nreasoning_effort=$effort", false)
+    }
+    if opts.tools.len() > 0u64 && opts.parallel_tool_calls {
+        push_seg(mut segs, "\nparallel_tool_calls=True", false)
+    }
+    push_seg(mut segs, "\n", false)
+    push_seg(mut segs, "</ernie:global_setting>", true)
+    if opts.tools.len() > 0u64 {
+        push_seg(mut segs, "\n", false)
+        push_seg(mut segs, "<ernie:tool_list>", true)
+        let tb = std.bytes.Bytes.with_capacity(512u64)
+        tb.push_str("\n[")
+        for i in 0u64..opts.tools.len() {
+            if i > 0u64 { tb.push_str(", ") }
+            let t = opts.tools[i]
+            let obj = std.bytes.Bytes.with_capacity(256u64)
+            obj.push_str("{\"function\": {\"description\": ")
+            std.json.push_str(mut obj, t.description)
+            obj.push_str(", \"name\": ")
+            std.json.push_str(mut obj, t.name)
+            obj.push_str(", \"parameters\": ")
+            obj.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle { sort_keys: true, spaced: true }))
+            obj.push_str("}, \"type\": \"function\"}")
+            tb.push_bytes(obj.view_of())
+        }
+        tb.push_str("]\n")
+        push_seg(mut segs, tb.to_str() ?? "\n[]\n", false)
+        push_seg(mut segs, "</ernie:tool_list>", true)
+    }
+    push_seg(mut segs, "<|ernie:im_end|>", true)
+    push_seg(mut segs, "\n", false)
+
+    let order = compute_reordered_indices(messages)
+    let last_user: i64 = -1i64
+    for oi in 0u64..order.len() {
+        if messages[order[oi]].role == "user" { last_user = oi.to_i64() }
+    }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let m = messages[order[oi]]
+        if m.role == "user" || ((m.role == "system" || m.role == "developer") && oi > 0u64) {
+            push_seg(mut segs, "<|ernie:im_start|>", true)
+            push_seg(mut segs, if m.role == "developer" { "system" } else { m.role }, false)
+            push_seg(mut segs, "\n", false)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|ernie:im_end|>", true)
+            push_seg(mut segs, "\n", false)
+            oi += 1u64
+        } else if m.role == "assistant" {
+            push_seg(mut segs, "<|ernie:im_start|>", true)
+            push_seg(mut segs, "assistant\n", false)
+            push_seg(mut segs, "<ernie:think>", true)
+            let keep = !thinking_off && (opts.preserve_reasoning || oi.to_i64() > last_user)
+            if keep && !m.reasoning.trim().is_empty() {
+                push_seg(mut segs, m.reasoning, false)
+            }
+            push_seg(mut segs, "</ernie:think>", true)
+            push_seg(mut segs, m.content, false)
+            if m.tool_calls.len() > 0u64 {
+                push_seg(mut segs, "<ernie:tool_call>", true)
+                push_seg(mut segs, "\n", false)
+                for tc in m.tool_calls {
+                    let cb = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+                    cb.push_str("<invoke name=\"")
+                    cb.push_str(tc.name)
+                    cb.push_str("\">")
+                    let _ = try {
+                        let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
+                        if ac.kind()? is .Object {
+                            let pairs: Vec<(str, str)> = []
+                            let cur = ac
+                            loop {
+                                let .Some(f) = cur.next_field()? else { break }
+                                let k = f.key_str()?
+                                let vb = std.bytes.Bytes.with_capacity(32u64)
+                                if f.value.kind()? is .Str {
+                                    vb.push_str(f.value.as_str()?)
+                                } else {
+                                    push_json_cursor_py(mut vb, f.value, PyJsonStyle { sort_keys: true, spaced: true })?
+                                }
+                                pairs.push((k, vb.to_str() ?? "null"))
+                            }
+                            for i in 1u64..pairs.len() {
+                                let kp = pairs[i].0.clone()
+                                let vp = pairs[i].1.clone()
+                                let j = i
+                                while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
+                                    pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+                                    j -= 1u64
+                                }
+                                pairs[j] = (kp, vp)
+                            }
+                            for i in 0u64..pairs.len() {
+                                cb.push_str("<parameter name=\"")
+                                cb.push_str(pairs[i].0)
+                                cb.push_str("\">")
+                                cb.push_str(pairs[i].1)
+                                cb.push_str("</parameter>")
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    cb.push_str("</invoke>\n")
+                    push_seg(mut segs, cb.to_str() ?? "", false)
+                }
+                push_seg(mut segs, "</ernie:tool_call>", true)
+            }
+            push_seg(mut segs, "<|ernie:im_end|>", true)
+            push_seg(mut segs, "\n", false)
+            oi += 1u64
+        } else if m.role == "tool" {
+            push_seg(mut segs, "<|ernie:im_start|>", true)
+            push_seg(mut segs, "tool", false)
+            while oi < order.len() && messages[order[oi]].role == "tool" {
+                push_seg(mut segs, "\n", false)
+                push_seg(mut segs, "<ernie:tool_output>", true)
+                push_seg(mut segs, messages[order[oi]].content, false)
+                push_seg(mut segs, "</ernie:tool_output>", true)
+                oi += 1u64
+            }
+            push_seg(mut segs, "<|ernie:im_end|>", true)
+            push_seg(mut segs, "\n", false)
+        } else {
+            oi += 1u64
+        }
+    }
+
+    if opts.add_generation_prompt {
+        push_seg(mut segs, "<|ernie:im_start|>", true)
+        push_seg(mut segs, "assistant\n", false)
+        push_seg(mut segs, "<ernie:think>", true)
+        if thinking_off {
+            push_seg(mut segs, "</ernie:think>", true)
+        }
+        if !opts.forced_opening.is_empty() {
+            push_forced_opening_segs(opts.forced_opening, mut segs)
+        }
+    }
+}

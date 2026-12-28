@@ -9,11 +9,18 @@ A native, Python-free OpenAI- and Anthropic-compatible LLM inference server writ
 ## Features
 
 - **Zero Python, Zero Pipe IPC:** Compiles to a standalone executable that binds directly to Basalt-Ada's C-ABI engine (`basalt_capi.dll`), eliminating Python startup, GIL contention, and IPC serialization overhead.
-- **Drop-In OpenAI Agentic Tool Calling:**
-  - Native **Qwen4** chat template (`Qwen4ChatEncoder` parity): `<|im_start|>tool`, assistant `tool_calls` XML history, `tool_call_id` reordering, compact `<think>` / `<think></think>`, and per-segment special-token anti-injection (`allow_special`).
-  - Control-token channel isolation (`by_id` mode for `<think>`, `</think>`, `<tool_call>`, `</tool_call>`) plus Markdown code-fence/backtick safety in plain-text mode so prose and documentation examples never trigger false tool calls.
-  - Structural XML parameter scanning preserving literal `<parameter>`, `</parameter>`, `</function>`, and `</tool_call>` tags inside file-edit arguments, with JSON Schema-aware type encoding and legacy JSON `{"name":...,"arguments":...}` fallback.
-  - Full `tool_choice` support (`auto`, `none`, `required`, and named function) including lossless post-`</think>` forced opening injection, parallel tool calls, and safe malformed/truncated handling.
+- **Full Basalt-Ada Model-Dialect Parity (10 Models):**
+  - **Qwen4** (`qwen4exp` / `qwen4`): `Qwen4ChatEncoder` parity, `<|im_start|>tool`, `tool_call_id` reordering, compact `<think>`/`<think></think>`, XML `<tool_call>` + `by_id` PUA control marks.
+  - **Muse Glimmer 1.5** (`museglimmer`): recipient-addressed framing (`<|begin_of_text|>`, `<|start|>assistant to=self|user|commentary|TOOL<|message|>...<|eom|>/<|eot|>`), `<atem:function_calls>`, schema-aware typing, `reasoning_effort` (`8`/`32`/`256`/`512`), `json_schema` system prompt injection, `current_date` override (`YYYY-MM-DD`), `by_id` control marks, and `--ablate FILE` support.
+  - **Mistral 5 Nano** (`mistral5`): v15 format (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with `json_schema`/`json_object`, `[INST]`, `[THINK]`, `[TOOL_CALLS]NAME[ARGS]{json}`, `[TOOL_RESULTS]`), consecutive role merging, `low`/`high`/`max` effort, `by_id` control marks, JSON-string-aware scanning, embedded-call rejection, and capped-finish safety.
+  - **Qwen3.5/3.6/3.8** (`qwen35`/`qwen35moe`/`qwen`), **Gemma 4** (`gemma4`), **DeepSeek-V4.1** (`deepseek41` DSML), **GLM-5.3-Flash** (`glm5next`), **Hy4-flash** (`hy4flash`, dynamic `HYTK` suffix), **Inkling 2 Mini** (`inkling2`), and **ERNIE-5.5-Flash** (`ernie55`) — all with per-segment `allow_special` anti-injection boundaries, reasoning extraction, tool-call parsing, and `tool_choice` forced openings.
+- **Drop-In OpenAI & Anthropic Agentic APIs:**
+  - Control-token channel isolation (`by_id` mode) plus Markdown code-fence/backtick safety in plain-text mode so prose and documentation examples never trigger false tool calls.
+  - Structural XML parameter scanning preserving literal `<parameter>`, `</parameter>`, `</function>`, and `</tool_call>` tags inside file-edit arguments, with JSON Schema-aware type encoding and legacy JSON fallback.
+  - Full `tool_choice` support (`auto`, `none`, `required`/`any`, and named function) including lossless post-`</think>` forced opening injection, parallel tool calls, and safe malformed/truncated handling.
+  - **Client `stop` / `stop_sequences` enforcement** in both streaming (with partial-suffix hold so stop strings never leak) and non-streaming modes, including Anthropic `stop_reason: "stop_sequence"` and `stop_sequence` reporting.
+  - **Anthropic `/v1/messages` tool-calling parity:** full `assistant` `tool_use` + `thinking` and `user` `tool_result` content-block history flattening, `output_config.effort`, `thinking.budget_tokens`, and `output_config.format` (`json_schema`).
+  - **OpenAI API completeness:** nested `reasoning: {"effort": "...", "enabled": false}`, `reasoning_budget`, `chat_template_kwargs` (`reasoning_effort`, `preserve_reasoning`, `current_date`), `POST /apply-template`, strict validation for `stop`, `logprobs`/`top_logprobs`, and `logit_bias`.
 - **Full Speculative & Caching Speed Stack:**
   - **DFlash2 speculative decoding** (`DraftPolicy`, up to 8-token verify windows).
   - **SuffixDrafter prompt lookup** for high-speed code refactoring, editing, and quoting.
@@ -75,8 +82,13 @@ All live benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_
 │   ├── engine_tests.blood
 │   └── spec_policy_tests.blood
 ├── chat/
-│   ├── template.blood            # Qwen4 native chat encoder, tool history, tool_choice, legacy formats
-│   ├── output_parser.blood       # Zero-alloc streaming reasoning & XML/JSON tool-call parser
+│   ├── template.blood            # ChatFormat routing, Qwen4 encoder, shared JSON/date helpers
+│   ├── dialect_museglimmer.blood # Muse Glimmer 1.5 template & by_id GlimmerStreamParser
+│   ├── dialect_mistral5.blood    # Mistral 5 Nano v15 template & by_id Mistral5StreamParser
+│   ├── dialects_other.blood      # Qwen3.x, Gemma 4, DeepSeek-V4.1, GLM-5.3, Hy4, Inkling 2, ERNIE 5.5 templates
+│   ├── dialect_parsers.blood     # Streaming parsers for all dialects + unified DialectOutputParser
+│   ├── stop_matcher.blood        # Streaming client stop / stop_sequences matcher
+│   ├── output_parser.blood       # Zero-alloc Qwen4/legacy streaming reasoning & XML/JSON tool-call parser
 │   └── chat_tests.blood
 ├── pack/
 │   ├── basalt_file.blood         # .basalt binary pack header & metadata validator
@@ -154,9 +166,10 @@ Pass `--host 0.0.0.0` (or `-BindHost 0.0.0.0`) only if remote clients on your LA
 
 | Endpoint | Description |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI Chat Completions (streaming SSE & non-streaming, tools, `tool_choice`, `reasoning_effort`, `response_format`, `stream_options.include_usage`) |
-| `POST /v1/completions` | OpenAI Legacy Text Completions (streaming & non-streaming) |
-| `POST /v1/messages` | Anthropic Messages API (streaming SSE & non-streaming, thinking & `tool_use` blocks) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (streaming SSE & non-streaming, tools, `tool_choice`, `reasoning_effort`, nested `reasoning.effort`, `stop`, `response_format`, `stream_options.include_usage`) |
+| `POST /v1/completions` | OpenAI Legacy Text Completions (streaming & non-streaming, `stop`) |
+| `POST /v1/messages` | Anthropic Messages API (streaming SSE & non-streaming, thinking, `tool_use`/`tool_result` history, `tool_choice`, `stop_sequences`, `output_config`) |
+| `POST /apply-template` | Render the active model dialect's prompt template without allocating an engine slot |
 | `GET /v1/models` | Loaded model metadata |
 | `POST /v1/trim` | Release unused working-set memory and parked KV slots |
 | `GET /health`, `GET /status`, `GET /metrics` | Health check, runtime status JSON, and Prometheus metrics |
@@ -166,9 +179,9 @@ Pass `--host 0.0.0.0` (or `-BindHost 0.0.0.0`) only if remote clients on your LA
 
 ## Known Limitations
 
-- **Tool call argument buffering:** Streaming tool calls emit one complete, schema-validated `delta.tool_calls` chunk upon `</tool_call>` rather than token-by-token partial JSON fragments (guarantees valid JSON arguments and prevents malformed leaks).
-- **Client `stop` strings:** `stop` / `stop_sequences` are parsed from requests but mid-generation custom stop-string matching is not yet enforced (model EOS tokens and `max_tokens` terminate generation).
-- **Anthropic `tool_result` history:** OpenAI `/v1/chat/completions` has full multi-turn tool history and `tool_choice` support; Anthropic `/v1/messages` multi-turn `tool_result` content-block flattening is not yet wired.
+- **Tool call argument buffering:** Streaming tool calls emit chunked `<= 8 KiB` UTF-8-safe `delta.tool_calls` fragments once a call block closes (guarantees valid JSON arguments and prevents malformed leaks).
+- **`logit_bias`:** Validated and refused with HTTP `400` because `basalt_capi.h` ABI v1 does not currently export a `set_logit_bias` entry point.
+- **Vision / audio inputs:** Image and video encoding endpoints are not yet exposed in the Blood server.
 
 ---
 

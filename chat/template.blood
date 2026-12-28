@@ -3,6 +3,15 @@ namespace basalt_blood.chat
 @derive(Copy, Eq, Show)
 pub enum ChatFormat {
     Qwen4
+    Qwen
+    MuseGlimmer
+    Mistral5
+    Gemma4
+    DeepSeek41
+    Glm5Next
+    Hy4Flash
+    Inkling2
+    Ernie55
     ChatMl
     Llama3
     Mistral
@@ -45,11 +54,27 @@ pub struct TemplateOptions {
     pub add_generation_prompt: bool = true
     pub tools: Vec<ToolDef> = []
     pub forced_opening: str = ""
+    pub current_date: str = ""
+    pub response_format_type: str = ""
+    pub response_format_schema: str = ""
+    pub preserve_reasoning: bool = true
+    pub hytk_suffix: str = ""
+    pub parallel_tool_calls: bool = true
 }
 
-/// Maps `.basalt` `arch` + `chat_format` metadata to a native `ChatFormat`.
+/// Maps `.basalt` `arch` + `chat_format` metadata to a native `ChatFormat`, matching
+/// `Basalt-Ada/serve/models/__init__.py`'s `dialect_for`.
 /// Checks `arch` for `qwen4` first because Qwen4 packs report `arch="qwen4exp"` with `chat_format="qwen"`.
 pub fn detect_model_chat_format(arch: str, chat_format: str) -> ChatFormat {
+    if arch == "museglimmer" || chat_format == "museglimmer" { return .MuseGlimmer }
+    if arch == "mistral5" || chat_format == "mistral5" { return .Mistral5 }
+    if arch == "gemma4" || chat_format == "gemma4" { return .Gemma4 }
+    if arch == "deepseek41" || chat_format == "deepseek41" { return .DeepSeek41 }
+    if arch == "glm5next" || arch == "glm5-next" || chat_format == "glm5next" || chat_format == "glm5-next" { return .Glm5Next }
+    if arch == "hy4flash" || arch == "hy_v4_flash" || chat_format == "hy4flash" || chat_format == "hy_v4_flash" { return .Hy4Flash }
+    if arch == "inkling2" || chat_format == "inkling2" { return .Inkling2 }
+    if arch == "ernie55" || chat_format == "ernie55" { return .Ernie55 }
+    if arch == "qwen35" || arch == "qwen35moe" || chat_format == "qwen35" || chat_format == "qwen35moe" { return .Qwen }
     if arch.contains("qwen4") || chat_format.contains("qwen4") { return .Qwen4 }
     if !chat_format.is_empty() {
         return detect_chat_format(chat_format)
@@ -59,6 +84,15 @@ pub fn detect_model_chat_format(arch: str, chat_format: str) -> ChatFormat {
 
 /// Maps a single format/arch hint string to a native `ChatFormat`.
 pub fn detect_chat_format(hint: str) -> ChatFormat {
+    if hint.contains("museglimmer") || hint.contains("muse") { return .MuseGlimmer }
+    if hint.contains("mistral5") { return .Mistral5 }
+    if hint.contains("gemma4") { return .Gemma4 }
+    if hint.contains("deepseek41") || hint.contains("deepseek-v4") { return .DeepSeek41 }
+    if hint.contains("glm5next") || hint.contains("glm5-next") || hint.contains("glm-5") { return .Glm5Next }
+    if hint.contains("hy4flash") || hint.contains("hy_v4_flash") || hint.contains("hy4") { return .Hy4Flash }
+    if hint.contains("inkling2") || hint.contains("inkling") { return .Inkling2 }
+    if hint.contains("ernie55") || hint.contains("ernie") { return .Ernie55 }
+    if hint.contains("qwen35") || hint.contains("qwen3") { return .Qwen }
     if hint.contains("qwen4") { return .Qwen4 }
     if hint.contains("qwen") || hint.contains("chatml") { return .ChatMl }
     if hint.contains("deepseek") || hint.contains("ds") { return .DeepSeek }
@@ -66,6 +100,152 @@ pub fn detect_chat_format(hint: str) -> ChatFormat {
     if hint.contains("mistral") || hint.contains("nemo") { return .Mistral }
     if hint.contains("llama") { return .Llama3 }
     .ChatMl
+}
+
+/// Returns true for dialects whose reference reply parser isolates control tokens by ID.
+pub fn dialect_uses_by_id(format: ChatFormat) -> bool {
+    match format {
+        .Qwen4 | .MuseGlimmer | .Mistral5 => true
+        _ => false
+    }
+}
+
+/// Returns the dialect's stop texts (used for live engine EOS checking and documentation).
+pub fn dialect_stop_texts(format: ChatFormat, hytk_suffix: str) -> Vec<str> {
+    match format {
+        .Qwen4 | .Qwen | .ChatMl => ["<|im_end|>", "<|endoftext|>"]
+        .MuseGlimmer => ["<|eot|>", "<|end_of_text|>"]
+        .Mistral5 => ["</s>"]
+        .Gemma4 => ["<turn|>", "<eos>", "<|tool_response>"]
+        .DeepSeek41 | .DeepSeek => ["<｜end▁of▁sentence｜>"]
+        .Glm5Next => ["<|endoftext|>", "<|user|>", "<|observation|>"]
+        .Hy4Flash => {
+            let sfx = if hytk_suffix.is_empty() { ":opensource" } else { hytk_suffix }
+            ["<｜hy_end${sfx}｜>"]
+        }
+        .Inkling2 => ["<|content_model_end_sampling|>"]
+        .Ernie55 => ["<|ernie:im_end|>", "<|ERNIE_MASK|>"]
+        .Llama3 => ["<|eot_id|>"]
+        .Mistral => ["</s>"]
+        .Gemma => ["<end_of_turn>", "<eos>"]
+    }
+}
+
+/// Extracts `HYTK` token suffix from a Hy4-flash Jinja template (defaults to `":opensource"`).
+pub fn extract_hy4_suffix(template_src: str) -> str {
+    let key = "set HYTK"
+    let pos = template_src.find(key) catch { std.NotFound {} => return ":opensource" }
+    let tb: [u8] = template_src
+    let i = pos + key.len()
+    while i < tb.len() && (tb[i] == ' ' || tb[i] == '\t' || tb[i] == '=') { i += 1u64 }
+    if i >= tb.len() || (tb[i] != '\'' && tb[i] != '"') { return ":opensource" }
+    let q = tb[i]
+    let start = i + 1u64
+    let end = tb.find_byte(start, tb.len(), q)
+    if end > start && end < tb.len() {
+        std.text.from_utf8_lossy(tb[start..end])
+    } else {
+        ":opensource"
+    }
+}
+
+/// Strict `YYYY-MM-DD` calendar date validator (matching `museglimmer.py`'s `date.fromisoformat`).
+pub fn validate_iso_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 10u64 || b[4u64] != '-' || b[7u64] != '-' { return false }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    let y: i64 = (b[0u64] - '0').to_i64() * 1000i64
+        + (b[1u64] - '0').to_i64() * 100i64
+        + (b[2u64] - '0').to_i64() * 10i64
+        + (b[3u64] - '0').to_i64()
+    let m: i64 = (b[5u64] - '0').to_i64() * 10i64 + (b[6u64] - '0').to_i64()
+    let d: i64 = (b[8u64] - '0').to_i64() * 10i64 + (b[9u64] - '0').to_i64()
+    if y < 1i64 || m < 1i64 || m > 12i64 || d < 1i64 { return false }
+    let leap = (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+    let dim: i64 = if m == 2i64 {
+        if leap { 29i64 } else { 28i64 }
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+    d <= dim
+}
+
+/// Converts Unix epoch seconds (UTC) to `YYYY-MM-DD` using Howard Hinnant's exact civil-from-days formula.
+pub fn civil_date_from_unix_sec(sec: u64) -> str {
+    let z: i64 = (sec / 86_400u64).to_i64() + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    if year < 1000i64 { out.push_byte('0') }
+    if year < 100i64 { out.push_byte('0') }
+    if year < 10i64 { out.push_byte('0') }
+    out.push_i64(year)
+    out.push_byte('-')
+    if m < 10i64 { out.push_byte('0') }
+    out.push_i64(m)
+    out.push_byte('-')
+    if d < 10i64 { out.push_byte('0') }
+    out.push_i64(d)
+    out.to_str() ?? "2026-01-01"
+}
+
+/// Returns whether generation starts inside the reasoning channel for `format`.
+pub fn dialect_starts_in_reasoning(format: ChatFormat, enable_thinking: Option<bool>, reasoning_effort: str) -> bool {
+    match format {
+        .Qwen4 => qwen4_effective_effort(enable_thinking, reasoning_effort) != "off"
+        .Qwen | .ChatMl | .DeepSeek | .DeepSeek41 | .Glm5Next | .Hy4Flash | .Ernie55 => {
+            match enable_thinking {
+                .Some(false) => false
+                .Some(true) => true
+                .None => {
+                    let e = reasoning_effort.trim()
+                    e != "off" && e != "none" && e != "disabled" && e != "false" && e != "no_think" && e != "minimal"
+                }
+            }
+        }
+        .Gemma4 => {
+            match enable_thinking {
+                .Some(false) => false
+                _ => {
+                    let e = reasoning_effort.trim()
+                    e != "off" && e != "none" && e != "disabled" && e != "false" && e != "no_think"
+                }
+            }
+        }
+        .MuseGlimmer | .Mistral5 | .Inkling2 | .Llama3 | .Mistral | .Gemma => false
+    }
+}
+
+/// Normalizes a client reasoning effort string for a given dialect.
+pub fn normalize_effort_token(raw: str) -> str {
+    let e = raw.trim()
+    if e == "none" || e == "off" || e == "disabled" || e == "false" || e == "no_think" {
+        "off"
+    } else if e == "minimal" {
+        "minimal"
+    } else if e == "low" {
+        "low"
+    } else if e == "medium" {
+        "medium"
+    } else if e == "high" {
+        "high"
+    } else if e == "xhigh" || e == "max" || e == "maximum" {
+        "max"
+    } else {
+        e.clone()
+    }
 }
 
 /// Resolves effective Qwen4 thinking mode (`"off" | "low" | "high" | "xhigh"`).
@@ -93,23 +273,204 @@ pub fn qwen4_effective_effort(enable_thinking: Option<bool>, effort: str) -> str
 }
 
 /// Builds the forced tool-call opening string for Qwen4 / Qwen3.5 (`<tool_call>\n` or `<tool_call>\n<function=NAME>\n`).
-pub fn forced_tool_opening(choice: ToolChoice, tools: [ToolDef]) -> str {
-    match choice {
-        .Auto | .None => ""
-        .Required => {
-            if tools.len() == 1u64 {
-                "<tool_call>\n<function=${tools[0u64].name}>\n"
-            } else {
-                "<tool_call>\n"
+priv fn forced_tool_opening(choice: ToolChoice, tools: [ToolDef]) -> str {
+    forced_tool_opening_for(.Qwen4, choice, tools, "")
+}
+
+/// Builds the forced tool-call opening string for any Basalt-Ada dialect.
+pub fn forced_tool_opening_for(format: ChatFormat, choice: ToolChoice, tools: [ToolDef], hytk_suffix: str) -> str {
+    let name_opt: Option<str> = match choice {
+        .Auto | .None => return ""
+        .Required => if tools.len() == 1u64 { .Some(tools[0u64].name.clone()) } else { .None }
+        .Named { name } => .Some(name.clone())
+    }
+    match format {
+        .MuseGlimmer => match name_opt {
+            .Some(n) => " to=$n<|message|><atem:function_calls>\n<atem:invoke name=\"$n\">\n"
+            .None => " to="
+        }
+        .Mistral5 => match name_opt {
+            .Some(n) => "[TOOL_CALLS]$n[ARGS]"
+            .None => "[TOOL_CALLS]"
+        }
+        .Gemma4 => match name_opt {
+            .Some(n) => "<|tool_call>call:$n{"
+            .None => "<|tool_call>call:"
+        }
+        .DeepSeek41 => match name_opt {
+            .Some(n) => "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$n\">\n"
+            .None => "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\""
+        }
+        .Glm5Next => match name_opt {
+            .Some(n) => "<tool_call>$n<arg_key>"
+            .None => "<tool_call>"
+        }
+        .Hy4Flash => {
+            let sfx = if hytk_suffix.is_empty() { ":opensource" } else { hytk_suffix }
+            match name_opt {
+                .Some(n) => "<tool_calls$sfx><tool_call$sfx>$n"
+                .None => "<tool_calls$sfx><tool_call$sfx>"
             }
         }
-        .Named { name } => "<tool_call>\n<function=$name>\n"
+        .Inkling2 => match name_opt {
+            .Some(n) => {
+                let nb = std.bytes.Bytes.with_capacity(n.len() * 2u64 + 80u64)
+                nb.push_str("<|message_model|>")
+                nb.push_str(n)
+                nb.push_str("<|content_invoke_tool_json|>{\"name\":")
+                std.json.push_str(mut nb, n)
+                nb.push_str(",\"args\":")
+                nb.to_str() ?? "<|message_model|>"
+            }
+            .None => "<|message_model|>"
+        }
+        .Ernie55 => match name_opt {
+            .Some(n) => "<ernie:tool_call>\n<invoke name=\"$n\">"
+            .None => "<ernie:tool_call>\n<invoke name=\""
+        }
+        _ => match name_opt {
+            .Some(n) => "<tool_call>\n<function=$n>\n"
+            .None => "<tool_call>\n"
+        }
     }
 }
 
-priv fn push_seg(mut segs: Vec<basalt_blood.engine.PromptSegment>, text: str, allow_special: bool) {
+pub fn push_seg(mut segs: Vec<basalt_blood.engine.PromptSegment>, text: str, allow_special: bool) {
     if text.is_empty() { return }
     segs.push(basalt_blood.engine.PromptSegment { text: text.clone(), allow_special })
+}
+
+/// Escapes HTML attribute characters (`&`, `"`, `'`, `<`, `>`) and newlines, matching `museglimmer_chat_template.jinja`'s `esc_attr`.
+pub fn push_html_attr_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '\r' || c == '\n' { out.push_byte(' ') }
+        else if c == '&' { out.push_str("&amp;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&#39;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else { out.push_byte(c) }
+    }
+}
+
+/// Replaces CR/LF with spaces (matching `museglimmer_chat_template.jinja`'s `esc_header`).
+pub fn push_header_sanitized(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '\r' || c == '\n' { out.push_byte(' ') } else { out.push_byte(c) }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PyJsonStyle {
+    pub sort_keys: bool = false
+    pub spaced: bool = true
+}
+
+/// Serializes any `std.json.Cursor` value using Python `json.dumps` spacing (`", "`, `": "`).
+/// When `style.sort_keys` is true, object keys are sorted lexicographically by byte/UTF-8 order.
+pub fn push_json_cursor_py(mut out: std.bytes.Bytes, c: std.json.Cursor, style: PyJsonStyle) fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => out.push_str("null")
+        .Bool => out.push_str(if c.as_bool()? { "true" } else { "false" })
+        .Number => out.push_bytes(c.raw()?)
+        .Str => std.json.push_str(mut out, c.as_str()?)
+        .Array => {
+            out.push_byte('[')
+            let cur = c
+            let first = true
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if !first {
+                    out.push_str(if style.spaced { ", " } else { "," })
+                }
+                first = false
+                push_json_cursor_py(mut out, el, style)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            if style.sort_keys {
+                let pairs: Vec<(str, str)> = []
+                let cur = c
+                loop {
+                    let .Some(f) = cur.next_field()? else { break }
+                    let k = f.key_str()?
+                    let vb = std.bytes.Bytes.with_capacity(32u64)
+                    push_json_cursor_py(mut vb, f.value, style)?
+                    pairs.push((k, vb.to_str() ?? "null"))
+                }
+                // Insertion sort by key (case-sensitive UTF-8 code-point order matches Python dictsort)
+                for i in 1u64..pairs.len() {
+                    let kp = pairs[i].0.clone()
+                    let vp = pairs[i].1.clone()
+                    let j: u64 = i
+                    while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
+                        pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+                        j -= 1u64
+                    }
+                    pairs[j] = (kp, vp)
+                }
+                for i in 0u64..pairs.len() {
+                    if i > 0u64 { out.push_str(if style.spaced { ", " } else { "," }) }
+                    std.json.push_str(mut out, pairs[i].0)
+                    out.push_str(if style.spaced { ": " } else { ":" })
+                    out.push_str(pairs[i].1)
+                }
+            } else {
+                let cur = c
+                let first = true
+                loop {
+                    let .Some(f) = cur.next_field()? else { break }
+                    if !first { out.push_str(if style.spaced { ", " } else { "," }) }
+                    first = false
+                    std.json.push_str(mut out, f.key_str()?)
+                    out.push_str(if style.spaced { ": " } else { ":" })
+                    push_json_cursor_py(mut out, f.value, style)?
+                }
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn str_gt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..n {
+        if ab[i] != bb[i] { return ab[i] > bb[i] }
+    }
+    ab.len() > bb.len()
+}
+
+/// Reformats a JSON string with Python `json.dumps` spacing (`(", ", ": ")`) and optional key sorting.
+pub fn format_json_py(raw_json: str, style: PyJsonStyle) -> str {
+    if raw_json.is_empty() { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 32u64)
+    let ok = try {
+        let cur = std.json.Cursor.new(raw_json)
+        push_json_cursor_py(mut out, cur, style)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { out.to_str() ?? raw_json.clone() } else { raw_json.clone() }
+}
+
+/// Computes the lowercased ASCII copy of `s` (for case-insensitive checks like `reasoning strength:`).
+pub fn to_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() ?? s.clone()
 }
 
 priv fn push_qwen4_tools_block_segs(tools: [ToolDef], mut segs: Vec<basalt_blood.engine.PromptSegment>) {
@@ -194,7 +555,7 @@ priv fn push_qwen4_history_tool_call(tc: HistoryToolCall, mut segs: Vec<basalt_b
 /// Computes the display order of indices `[0..messages.len())`, reordering any run of consecutive
 /// `tool` messages to match the preceding `assistant.tool_calls` order by `tool_call_id` (matching
 /// `Qwen4ChatEncoder._reorder_tool_results`). Unmatched runs stay in original order.
-priv fn compute_reordered_indices(messages: [ChatMessage]) -> Vec<u64> {
+pub fn compute_reordered_indices(messages: [ChatMessage]) -> Vec<u64> {
     let n: u64 = messages.len()
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
     let last_asst_idx: Option<u64> = .None
@@ -354,8 +715,7 @@ priv fn format_qwen4_segments(
     }
 }
 
-/// Splits a forced opening (`<tool_call>\n` or `<tool_call>\n<function=NAME>\n`) into
-/// protocol-special `<tool_call>\n` + data `<function=NAME>\n` segments.
+/// Splits a forced opening into protocol-special + data segments for safe tokenization.
 pub fn push_forced_opening_segs(opening: str, mut segs: Vec<basalt_blood.engine.PromptSegment>) {
     if opening.starts_with("<tool_call>\n") {
         push_seg(mut segs, "<tool_call>\n", true)
@@ -363,6 +723,28 @@ pub fn push_forced_opening_segs(opening: str, mut segs: Vec<basalt_blood.engine.
             let ob: [u8] = opening
             let rest = std.text.from_utf8_lossy(ob[12u64..ob.len()])
             push_seg(mut segs, rest, false)
+        }
+    } else if opening.starts_with("[TOOL_CALLS]") {
+        push_seg(mut segs, "[TOOL_CALLS]", true)
+        if opening.ends_with("[ARGS]") && opening.len() > 18u64 {
+            let ob: [u8] = opening
+            let name = std.text.from_utf8_lossy(ob[12u64..(ob.len() - 6u64)])
+            push_seg(mut segs, name, false)
+            push_seg(mut segs, "[ARGS]", true)
+        } else if opening.len() > 12u64 {
+            let ob: [u8] = opening
+            push_seg(mut segs, std.text.from_utf8_lossy(ob[12u64..ob.len()]), false)
+        }
+    } else if opening.starts_with(" to=") {
+        if (try opening.find("<|message|>")).ok() is .Some(mpos) {
+            let ob: [u8] = opening
+            push_seg(mut segs, std.text.from_utf8_lossy(ob[0u64..mpos]), false)
+            push_seg(mut segs, "<|message|>", true)
+            if mpos + 11u64 < ob.len() {
+                push_seg(mut segs, std.text.from_utf8_lossy(ob[(mpos + 11u64)..ob.len()]), false)
+            }
+        } else {
+            push_seg(mut segs, opening, false)
         }
     } else if !opening.is_empty() {
         push_seg(mut segs, opening, true)
@@ -542,16 +924,28 @@ priv fn format_gemma(messages: [ChatMessage], opts: TemplateOptions, mut out: st
 }
 
 /// Renders chat messages as tokenization segments (`allow_special` per segment) AND writes the
-/// flat prompt string into `out`. Qwen4 uses anti-injection segment boundaries matching `Qwen4ChatEncoder`.
+/// flat prompt string into `out`. All modern Basalt-Ada dialects use anti-injection segment boundaries.
 pub fn format_chat_segments(
     messages: [ChatMessage],
     opts: TemplateOptions,
     mut out: std.bytes.Bytes,
 ) -> Vec<basalt_blood.engine.PromptSegment> {
     match opts.format {
-        .Qwen4 => {
+        .Qwen4 | .Qwen | .MuseGlimmer | .Mistral5 | .Gemma4 | .DeepSeek41 | .Glm5Next | .Hy4Flash | .Inkling2 | .Ernie55 => {
             let segs: Vec<basalt_blood.engine.PromptSegment> = Vec.with_capacity<basalt_blood.engine.PromptSegment>(messages.len() * 4u64 + 16u64)
-            format_qwen4_segments(messages, opts, mut segs)
+            match opts.format {
+                .Qwen4 => format_qwen4_segments(messages, opts, mut segs)
+                .Qwen => format_qwen_segments(messages, opts, mut segs)
+                .MuseGlimmer => format_museglimmer_segments(messages, opts, mut segs)
+                .Mistral5 => format_mistral5_segments(messages, opts, mut segs)
+                .Gemma4 => format_gemma4_segments(messages, opts, mut segs)
+                .DeepSeek41 => format_deepseek41_segments(messages, opts, mut segs)
+                .Glm5Next => format_glm5next_segments(messages, opts, mut segs)
+                .Hy4Flash => format_hy4flash_segments(messages, opts, mut segs)
+                .Inkling2 => format_inkling2_segments(messages, opts, mut segs)
+                .Ernie55 => format_ernie55_segments(messages, opts, mut segs)
+                _ => ()
+            }
             for s in segs {
                 out.push_str(s.text)
             }
@@ -565,7 +959,7 @@ pub fn format_chat_segments(
                 .Mistral => format_mistral(messages, opts, mut out)
                 .DeepSeek => format_deepseek(messages, opts, mut out)
                 .Gemma => format_gemma(messages, opts, mut out)
-                .Qwen4 => ()
+                _ => ()
             }
             let flat = std.text.from_utf8_lossy(out.view_range(start, out.len()))
             if flat.is_empty() {

@@ -399,3 +399,337 @@ test "output parser steady-state token feed allocates zero heap memory" {
     assert r_bytes == 5u64
     assert c_bytes == 7u64
 }
+
+test "detect_model_chat_format routes all Basalt-Ada architectures accurately" {
+    assert detect_model_chat_format("qwen4exp", "qwen") is .Qwen4
+    assert detect_model_chat_format("qwen35", "qwen") is .Qwen
+    assert detect_model_chat_format("qwen35moe", "qwen") is .Qwen
+    assert detect_model_chat_format("museglimmer", "") is .MuseGlimmer
+    assert detect_model_chat_format("mistral5", "") is .Mistral5
+    assert detect_model_chat_format("gemma4", "") is .Gemma4
+    assert detect_model_chat_format("deepseek41", "") is .DeepSeek41
+    assert detect_model_chat_format("glm5next", "") is .Glm5Next
+    assert detect_model_chat_format("glm5-next", "") is .Glm5Next
+    assert detect_model_chat_format("hy4flash", "") is .Hy4Flash
+    assert detect_model_chat_format("hy_v4_flash", "") is .Hy4Flash
+    assert detect_model_chat_format("inkling2", "") is .Inkling2
+    assert detect_model_chat_format("ernie55", "") is .Ernie55
+    assert extract_hy4_suffix("{%- set HYTK = ':custom' %}") == ":custom"
+    assert extract_hy4_suffix("no marker") == ":opensource"
+    assert validate_iso_date("2026-12-28")
+    assert validate_iso_date("2024-02-29")
+    assert !validate_iso_date("2026-02-29")
+    assert !validate_iso_date("2026-13-01")
+    assert !validate_iso_date("2026-1-1")
+    assert civil_date_from_unix_sec(0u64) == "1970-01-01"
+    assert civil_date_from_unix_sec(1_767_225_600u64) == "2026-01-01"
+}
+
+test "StopMatcher cuts cleanly across 1-byte boundaries and flushes non-matching suffixes" {
+    let m = StopMatcher.new(["STOP", "\nUser:"])
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let inp: [u8] = b"Hello ST! world ST"
+    let hit = false
+    for i in 0u64..inp.len() {
+        let matched = m.push(inp[i..(i + 1u64)]) { sl => out.push_bytes(sl) }
+        if matched { hit = true; break }
+    }
+    assert !hit
+    m.flush { sl => out.push_bytes(sl) }
+    assert out.to_str()? == "Hello ST! world ST"
+
+    let m2 = StopMatcher.new(["STOP", "ST"])
+    let out2 = std.bytes.Bytes.with_capacity(64u64)
+    let inp2: [u8] = b"abcSTOPxyz"
+    let hit2 = false
+    for i in 0u64..inp2.len() {
+        let matched2 = m2.push(inp2[i..(i + 1u64)]) { sl => out2.push_bytes(sl) }
+        if matched2 { hit2 = true; break }
+    }
+    assert hit2
+    assert out2.to_str()? == "abc"
+    assert m2.hit == .Some("STOP") || m2.hit == .Some("ST")
+}
+
+test "Muse Glimmer 1.5 template, by_id parser, bare headers, and schema-aware atem calls" {
+    assert museglimmer_effort_strength(.None, "low") == 8i64
+    assert museglimmer_effort_strength(.None, "medium") == 32i64
+    assert museglimmer_effort_strength(.None, "high") == 256i64
+    assert museglimmer_effort_strength(.None, "xhigh") == 512i64
+    assert museglimmer_effort_strength(.None, "max") == 512i64
+    assert museglimmer_effort_strength(.Some(false), "high") == 8i64
+    assert museglimmer_effort_strength(.None, "20") == 8i64
+    assert museglimmer_effort_strength(.None, "21") == 32i64
+    assert museglimmer_effort_strength(.None, "300") == 256i64
+
+    let tools: Vec<ToolDef> = [
+        ToolDef {
+            name: "read",
+            description: "Read file",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        },
+    ]
+    let tools_tpl: Vec<ToolDef> = [
+        ToolDef {
+            name: "read",
+            description: "Read file",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        },
+    ]
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "Honor Reasoning effort hints." },
+        ChatMessage { role: "user", content: "Check <|eot|>" },
+    ]
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let segs = format_chat_segments(
+        msgs,
+        TemplateOptions {
+            format: .MuseGlimmer,
+            reasoning_effort: "high",
+            current_date: "2026-12-28",
+            response_format_type: "json_schema",
+            response_format_schema: "{\"type\":\"object\"}",
+            tools: tools_tpl,
+        },
+        mut out,
+    )
+    let prompt = out.to_str()?
+    assert prompt.starts_with("<|begin_of_text|><|start|>system<|message|>")
+    assert prompt.contains("Current date: 2026-12-28.")
+    assert prompt.contains("Honor Reasoning strength hints.")
+    assert prompt.contains("Reasoning strength: 256.")
+    assert prompt.contains("<atem:function_calls>")
+    assert prompt.contains("additionalProperties")
+    assert prompt.contains("adhere to the following json schema:")
+    assert prompt.ends_with("<|start|>assistant")
+    let safe_user = for s in segs {
+        if s.text == "Check <|eot|>" { break !s.allow_special }
+    } else { false }
+    assert safe_user
+
+    // by_id streaming parse with 1-byte chunks: self -> commentary (reasoning in json_answer) -> tool call -> user
+    let stream_b = std.bytes.Bytes.with_capacity(512u64)
+    stream_b.push_str(" to=self")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE)
+    stream_b.push_str("Plan step")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_EOM)
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_START)
+    stream_b.push_str("assistant to=read")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE)
+    stream_b.push_str("<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">a&amp;b.txt</atem:parameter>\n<atem:parameter name=\"limit\">15</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_EOM)
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_START)
+    stream_b.push_str("assistant to=user")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE)
+    stream_b.push_str("Done!")
+    stream_b.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_EOT)
+
+    let gp = DialectOutputParser.new(
+        DialectParserOpts { format: .MuseGlimmer, parse_tools: true, by_id: true },
+        tools,
+    )
+    let r = std.bytes.Bytes.with_capacity(64u64)
+    let c = std.bytes.Bytes.with_capacity(64u64)
+    let calls: Vec<str> = []
+    let raw = stream_b.view_of()
+    for i in 0u64..raw.len() {
+        gp.feed(raw[i..(i + 1u64)]) { ch, sl =>
+            match ch {
+                .Reasoning => r.push_bytes(sl)
+                .Content => c.push_bytes(sl)
+                .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+    }
+    gp.finish(false) { ch, sl =>
+        match ch {
+            .Reasoning => r.push_bytes(sl)
+            .Content => c.push_bytes(sl)
+            .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert r.to_str()? == "Plan step"
+    assert c.to_str()? == "Done!"
+    assert calls.len() == 1u64
+    let .Some(tc) = parse_tool_call(calls[0u64], tools) else { assert false; return }
+    assert tc.name == "read"
+    let ac = std.json.Cursor.new(tc.arguments_json)
+    // Attribute names are HTML-unescaped; parameter values are verbatim (not XML-unescaped), matching museglimmer.py
+    assert ac.field("path")?.as_str()? == "a&amp;b.txt"
+    assert ac.field("limit")?.as_i64()? == 15i64
+
+    // Bare header switching from reasoning to content without <|eom|>
+    let gp_bare = DialectOutputParser.new(
+        DialectParserOpts { format: .MuseGlimmer, parse_tools: true, by_id: false },
+        tools,
+    )
+    let r2 = std.bytes.Bytes.with_capacity(64u64)
+    let c2 = std.bytes.Bytes.with_capacity(64u64)
+    gp_bare.feed(" to=self<|message|>Hmm to=user<|message|>Answer<|eot|>") { ch, sl =>
+        match ch {
+            .Reasoning => r2.push_bytes(sl)
+            .Content => c2.push_bytes(sl)
+            .ToolCallJson => ()
+        }
+    }
+    gp_bare.finish(false) { _, _ => () }
+    assert r2.to_str()? == "Hmm"
+    assert c2.to_str()? == "Answer"
+}
+
+test "Mistral 5 Nano v15 template, by_id parser, JSON-string safety, embedded-call rejection, and capped finish" {
+    assert mistral5_effort_level(.None, "low") == "low"
+    assert mistral5_effort_level(.None, "medium") == "high"
+    assert mistral5_effort_level(.None, "high") == "high"
+    assert mistral5_effort_level(.None, "xhigh") == "max"
+    assert mistral5_effort_level(.Some(false), "max") == "low"
+
+    let tools: Vec<ToolDef> = [
+        ToolDef { name: "run", description: "Run", parameters_json: "{\"type\":\"object\"}" },
+    ]
+    let tools_tpl: Vec<ToolDef> = [
+        ToolDef { name: "run", description: "Run", parameters_json: "{\"type\":\"object\"}" },
+    ]
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "Sys" },
+        ChatMessage { role: "user", content: "U1" },
+        ChatMessage { role: "user", content: "U2" },
+    ]
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let segs = format_chat_segments(
+        msgs,
+        TemplateOptions {
+            format: .Mistral5,
+            reasoning_effort: "low",
+            response_format_type: "json_object",
+            tools: tools_tpl,
+        },
+        mut out,
+    )
+    let prompt = out.to_str()?
+    assert prompt.starts_with("<s>[SYSTEM_PROMPT]Sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS][")
+    assert prompt.contains("[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]")
+    assert prompt.contains("[INST]U1\n\nU2[/INST]")
+    let _ = segs
+
+    // by_id streaming parse where `[TOOL_CALLS]` appears INSIDE a JSON string arg (must not split!)
+    let sb = std.bytes.Bytes.with_capacity(256u64)
+    sb.push_str("[THINK]Plan.[/THINK]\n")
+    sb.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_CALL)
+    sb.push_str("run")
+    sb.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_ARGS)
+    sb.push_str("{\"cmd\":\"echo ")
+    sb.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_CALL)
+    sb.push_str("x\"}")
+    sb.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_CALL)
+    sb.push_str("run")
+    sb.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_ARGS)
+    sb.push_str("{\"cmd\":\"pwd\"}")
+
+    let mp = DialectOutputParser.new(
+        DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true },
+        tools,
+    )
+    let mr = std.bytes.Bytes.with_capacity(64u64)
+    let calls: Vec<str> = []
+    let raw = sb.view_of()
+    for i in 0u64..raw.len() {
+        mp.feed(raw[i..(i + 1u64)]) { ch, sl =>
+            match ch {
+                .Reasoning => mr.push_bytes(sl)
+                .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+                .Content => ()
+            }
+        }
+    }
+    mp.finish(false) { ch, sl =>
+        if ch is .ToolCallJson { calls.push(std.text.from_utf8_lossy(sl)) }
+    }
+    assert mr.to_str()? == "Plan."
+    assert calls.len() == 2u64
+    let .Some(c0) = parse_tool_call(calls[0u64], tools) else { assert false; return }
+    assert std.json.Cursor.new(c0.arguments_json).field("cmd")?.as_str()? == "echo [TOOL_CALLS]x"
+
+    // Embedded call header (swallowed missing quote) must be rejected as text, NOT executed!
+    let bad_b = std.bytes.Bytes.with_capacity(128u64)
+    bad_b.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_CALL)
+    bad_b.push_str("a")
+    bad_b.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_ARGS)
+    bad_b.push_str("{\"x\":\"")
+    bad_b.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_CALL)
+    bad_b.push_str("b")
+    bad_b.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_ARGS)
+    bad_b.push_str("y\"}")
+    let mp2 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true }, tools)
+    let bad_calls: u64 = 0u64
+    let bad_txt = std.bytes.Bytes.with_capacity(128u64)
+    mp2.feed(bad_b.view_of()) { ch, sl =>
+        if ch is .ToolCallJson { bad_calls += 1u64 } else if ch is .Content { bad_txt.push_bytes(sl) }
+    }
+    mp2.finish(false) { ch, sl =>
+        if ch is .ToolCallJson { bad_calls += 1u64 } else if ch is .Content { bad_txt.push_bytes(sl) }
+    }
+    assert bad_calls == 0u64
+    assert bad_txt.len() > 0u64
+
+    // Capped finish drops truncated call
+    let mp3 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: false }, tools)
+    let c3 = 0u64
+    let t3 = std.bytes.Bytes.with_capacity(64u64)
+    mp3.feed("[TOOL_CALLS]run[ARGS]{\"cmd\":\"cut") { ch, sl =>
+        if ch is .ToolCallJson { c3 += 1u64 } else if ch is .Content { t3.push_bytes(sl) }
+    }
+    mp3.finish(true) { ch, sl =>
+        if ch is .ToolCallJson { c3 += 1u64 } else if ch is .Content { t3.push_bytes(sl) }
+    }
+    assert c3 == 0u64
+    assert t3.len() == 0u64
+}
+
+test "Gemma4, DeepSeek41, Glm5Next, Hy4Flash, Inkling2, and Ernie55 streaming parsers decode tool calls cleanly" {
+    let tools: Vec<ToolDef> = [
+        ToolDef { name: "read", description: "Read", parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}" },
+    ]
+    let cases: Vec<(ChatFormat, bool, str, str)> = [
+        (.Gemma4, true, "", "<|channel>thought\nT\n<channel|>Ans<|tool_call>call:read{path:<|\"|>a.txt<|\"|>,n:7}<tool_call|>"),
+        (.DeepSeek41, true, "", "T</think>Ans\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">7</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+        (.Glm5Next, true, "", "T</think>\nAns\n<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>n</arg_key><arg_value>7</arg_value></tool_call>"),
+        (.Hy4Flash, true, ":custom", "T</think:custom>Ans<tool_calls:custom><tool_call:custom>read<arg_key:custom>path</arg_key:custom><arg_value:custom>a.txt</arg_value:custom><arg_key:custom>n</arg_key:custom><arg_value:custom>7</arg_value:custom></tool_call:custom></tool_calls:custom>"),
+        (.Inkling2, false, "", "<|message_model|><|content_thinking|>T<|end_message|><|message_model|><|content_text|>Ans<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.txt\",\"n\":7}}<|end_message|>"),
+        (.Ernie55, true, "", "T</ernie:think>Ans<ernie:tool_call>\n<invoke name=\"read\"><parameter name=\"path\">a.txt</parameter><parameter name=\"n\">7</parameter></invoke>\n</ernie:tool_call>"),
+    ]
+    for (fmt, start_r, sfx, sample) in cases {
+        let p = DialectOutputParser.new(
+            DialectParserOpts { format: fmt, start_in_reasoning: start_r, parse_tools: true, hytk_suffix: sfx.clone() },
+            tools,
+        )
+        let r = std.bytes.Bytes.with_capacity(32u64)
+        let c = std.bytes.Bytes.with_capacity(32u64)
+        let calls: Vec<str> = []
+        let sb: [u8] = sample
+        for i in 0u64..sb.len() {
+            p.feed(sb[i..(i + 1u64)]) { ch, sl =>
+                match ch {
+                    .Reasoning => r.push_bytes(sl)
+                    .Content => c.push_bytes(sl)
+                    .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+                }
+            }
+        }
+        p.finish(false) { ch, sl =>
+            match ch {
+                .Reasoning => r.push_bytes(sl)
+                .Content => c.push_bytes(sl)
+                .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+        assert r.to_str()?.trim() == "T"
+        assert c.to_str()?.trim() == "Ans"
+        assert calls.len() == 1u64
+        let .Some(tc) = parse_tool_call(calls[0u64], tools) else { assert false; return }
+        assert tc.name == "read"
+        let ac = std.json.Cursor.new(tc.arguments_json)
+        assert ac.field("path")?.as_str()? == "a.txt"
+        assert ac.field("n")?.as_i64()? == 7i64
+    }
+}

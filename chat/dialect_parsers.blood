@@ -1,0 +1,1200 @@
+namespace basalt_blood.chat
+
+// Shared helper to emit a canonical `{"name":"...","arguments":{...}}` JSON envelope.
+priv fn emit_canonical_call(name: str, args_json: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    let env = std.bytes.Bytes.with_capacity(name.len() + args_json.len() + 32u64)
+    env.push_str("{\"name\":")
+    std.json.push_str(mut env, name)
+    env.push_str(",\"arguments\":")
+    if args_json.len() == 0u64 {
+        env.push_bytes(b"{}")
+    } else {
+        env.push_bytes(args_json)
+    }
+    env.push_byte('}')
+    emit(.ToolCallJson, env.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Gemma 4 Streaming Output Parser (`Gemma4Parser` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Gemma4State {
+    Between
+    Reasoning
+    Content
+    Call
+}
+
+pub struct Gemma4StreamParser {
+    state: Gemma4State
+    buf: std.bytes.Bytes
+    parse_tools: bool
+    fresh: bool
+}
+
+pub fn Gemma4StreamParser.new(opts: DialectParserOpts) -> Gemma4StreamParser {
+    let st: Gemma4State = if opts.start_in_reasoning && opts.json_answer {
+        .Between
+    } else if opts.start_in_reasoning {
+        .Reasoning
+    } else {
+        .Content
+    }
+    Gemma4StreamParser {
+        state: st,
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools: opts.parse_tools,
+        fresh: st is .Reasoning,
+    }
+}
+
+pub fn Gemma4StreamParser.seed_forced_opening(mut p: Gemma4StreamParser, opening: str) {
+    if opening.is_empty() { return }
+    p.state = .Content
+    p.fresh = false
+    p.buf.clear()
+    p.buf.push_str(opening)
+}
+
+priv fn gemma4_parse_value(s: [u8], start: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let i = skip_ws(s, start)
+    if i >= s.len() { return .None }
+    if slice_starts_with(s, i, b"<|\"|>") {
+        let j = std.bytes.find(s, i + 5u64, s.len(), b"<|\"|>")
+        if j >= s.len() { return .None }
+        let inner = std.text.from_utf8_lossy(s[(i + 5u64)..j])
+        std.json.push_str(mut out, inner)
+        return .Some(j + 5u64)
+    }
+    if s[i] == '"' {
+        let p = i + 1u64
+        let esc = false
+        while p < s.len() {
+            let c = s[p]
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' {
+                out.push_bytes(s[i..(p + 1u64)])
+                return .Some(p + 1u64)
+            }
+            p += 1u64
+        }
+        return .None
+    }
+    if s[i] == '[' {
+        out.push_byte('[')
+        let pos = i + 1u64
+        let first = true
+        loop {
+            pos = skip_ws(s, pos)
+            if pos >= s.len() { return .None }
+            if s[pos] == ']' { out.push_byte(']'); return .Some(pos + 1u64) }
+            if !first { out.push_byte(',') }
+            first = false
+            let .Some(next_p) = gemma4_parse_value(s, pos, mut out) else { return .None }
+            pos = skip_ws(s, next_p)
+            if pos >= s.len() { return .None }
+            if s[pos] == ',' { pos += 1u64 }
+            else if s[pos] != ']' { return .None }
+        }
+    }
+    if s[i] == '{' {
+        out.push_byte('{')
+        let pos = i + 1u64
+        let first = true
+        loop {
+            pos = skip_ws(s, pos)
+            if pos >= s.len() { return .None }
+            if s[pos] == '}' { out.push_byte('}'); return .Some(pos + 1u64) }
+            let key: str = ""
+            if slice_starts_with(s, pos, b"<|\"|>") {
+                let kj = std.bytes.find(s, pos + 5u64, s.len(), b"<|\"|>")
+                if kj >= s.len() { return .None }
+                key = std.text.from_utf8_lossy(s[(pos + 5u64)..kj])
+                pos = kj + 5u64
+            } else if s[pos] == '"' {
+                let kp = pos + 1u64
+                let esc = false
+                let kend = s.len()
+                while kp < s.len() {
+                    let c = s[kp]
+                    if esc { esc = false }
+                    else if c == '\\' { esc = true }
+                    else if c == '"' { kend = kp; break }
+                    kp += 1u64
+                }
+                if kend >= s.len() { return .None }
+                key = (try std.json.Cursor.new(s[pos..(kend + 1u64)]).as_str()).ok() ?? ""
+                pos = kend + 1u64
+            } else {
+                let colon = s.find_byte(pos, s.len(), ':')
+                if colon >= s.len() { return .None }
+                key = std.text.from_utf8_lossy(trim_ws_slice(s[pos..colon]))
+                pos = colon
+            }
+            pos = skip_ws(s, pos)
+            if pos >= s.len() || s[pos] != ':' { return .None }
+            if !first { out.push_byte(',') }
+            first = false
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            let .Some(next_p) = gemma4_parse_value(s, pos + 1u64, mut out) else { return .None }
+            pos = skip_ws(s, next_p)
+            if pos >= s.len() { return .None }
+            if s[pos] == ',' { pos += 1u64 }
+            else if s[pos] != '}' { return .None }
+        }
+    }
+    // Bare number / true / false / null up to `,`, `}`, or `]`
+    let end = i
+    while end < s.len() && s[end] != ',' && s[end] != '}' && s[end] != ']' { end += 1u64 }
+    if end >= s.len() { return .None }
+    let tok = trim_ws_slice(s[i..end])
+    if tok.eq(b"true") || tok.eq(b"false") || tok.eq(b"null") || is_valid_complete_json(tok) {
+        out.push_bytes(tok)
+        return .Some(end)
+    }
+    .None
+}
+
+priv fn gemma4_thought_head(buf: [u8]) -> Option<(u64, bool)> {
+    // Returns Some((consumed, is_reasoning)) when decided, None when prefix needs more bytes.
+    let head: [u8] = b"<|channel>thought\n"
+    let thought: [u8] = b"<|channel>thought"
+    if slice_starts_with(buf, 0u64, head) { return .Some((head.len(), true)) }
+    if is_prefix_of_tag(buf, 0u64, head) { return .None }
+    if slice_starts_with(buf, 0u64, thought) {
+        let rest = buf[thought.len()..buf.len()]
+        if slice_starts_with(rest, 0u64, b"<channel|>") { return .Some((thought.len() + 10u64, false)) }
+        if is_prefix_of_tag(rest, 0u64, b"<channel|>") { return .None }
+        if slice_starts_with(rest, 0u64, b"<|tool_call>") { return .Some((thought.len(), false)) }
+        if is_prefix_of_tag(rest, 0u64, b"<|tool_call>") { return .None }
+        if slice_starts_with(rest, 0u64, b"<tool_call|>") { return .Some((thought.len() + 12u64, false)) }
+        if is_prefix_of_tag(rest, 0u64, b"<tool_call|>") { return .None }
+    }
+    .Some((0u64, false))
+}
+
+priv fn gemma4_step(mut p: Gemma4StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    match p.state {
+        .Between => {
+            let .Some((n, is_r)) = gemma4_thought_head(buf) else { return false }
+            p.buf.consume(n)
+            p.state = if is_r { .Reasoning } else { .Content }
+            true
+        }
+        .Reasoning => {
+            if p.fresh {
+                let .Some((n, is_r)) = gemma4_thought_head(buf) else { return false }
+                p.fresh = false
+                if n > 0u64 {
+                    p.buf.consume(n)
+                    if !is_r { p.state = .Content }
+                    return true
+                }
+            }
+            let end = std.bytes.find(buf, 0u64, buf.len(), b"<channel|>")
+            if end < buf.len() {
+                if end > 0u64 { emit(.Reasoning, buf[0u64..end]) }
+                p.buf.consume(end + 10u64)
+                p.state = .Content
+                return true
+            }
+            let hold = partial_suffix_len(buf, b"<channel|>")
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(.Reasoning, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Content => {
+            let pch = std.bytes.find(buf, 0u64, buf.len(), b"<|channel>")
+            let pca = if p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), b"<|tool_call>") } else { buf.len() }
+            if pch < buf.len() && pch <= pca {
+                if pch > 0u64 { emit(.Content, buf[0u64..pch]); p.buf.consume(pch); return true }
+                let .Some((n, is_r)) = gemma4_thought_head(buf) else { return false }
+                if n > 0u64 {
+                    p.buf.consume(n)
+                    p.state = if is_r { .Reasoning } else { .Content }
+                    p.fresh = false
+                } else {
+                    emit(.Content, b"<|channel>")
+                    p.buf.consume(10u64)
+                }
+                return true
+            }
+            if pca < buf.len() {
+                if pca > 0u64 { emit(.Content, buf[0u64..pca]) }
+                p.buf.consume(pca + 12u64)
+                p.state = .Call
+                return true
+            }
+            let h1 = partial_suffix_len(buf, b"<|channel>")
+            let h2 = if p.parse_tools { partial_suffix_len(buf, b"<|tool_call>") } else { 0u64 }
+            let hold = max_u64(h1, h2)
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(.Content, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Call => {
+            if !slice_starts_with(buf, 0u64, b"call:") {
+                if is_prefix_of_tag(buf, 0u64, b"call:") { return false }
+                emit(.Content, b"<|tool_call>")
+                p.state = .Content
+                return true
+            }
+            let cend = std.bytes.find(buf, 5u64, buf.len(), b"<tool_call|>")
+            if cend >= buf.len() { return false }
+            let body = buf[5u64..cend]
+            let brace = body.find_byte(0u64, body.len(), '{')
+            if brace >= body.len() {
+                let fname = std.text.from_utf8_lossy(trim_ws_slice(body))
+                if !fname.is_empty() { emit_canonical_call(fname, b"{}", emit) }
+            } else {
+                let fname = std.text.from_utf8_lossy(trim_ws_slice(body[0u64..brace]))
+                let args_out = std.bytes.Bytes.with_capacity(body.len())
+                if gemma4_parse_value(body, brace, mut args_out) is .Some(_) && !fname.is_empty() {
+                    emit_canonical_call(fname, args_out.view_of(), emit)
+                }
+            }
+            p.buf.consume(cend + 12u64)
+            p.state = .Content
+            true
+        }
+    }
+}
+
+pub fn Gemma4StreamParser.feed(mut p: Gemma4StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    while gemma4_step(mut p, emit) {}
+}
+
+pub fn Gemma4StreamParser.finish(mut p: Gemma4StreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    while gemma4_step(mut p, emit) {}
+    if p.buf.len() > 0u64 {
+        match p.state {
+            .Reasoning => emit(.Reasoning, p.buf.view_of())
+            .Content | .Between => emit(.Content, p.buf.view_of())
+            .Call => () // truncated call dropped cleanly
+        }
+        p.buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. DeepSeek-V4.1 Streaming Output Parser (`DeepseekParser` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DsState {
+    Reasoning
+    Content
+    Call
+}
+
+pub struct DeepSeek41StreamParser {
+    state: DsState
+    buf: std.bytes.Bytes
+    parse_tools: bool
+}
+
+pub fn DeepSeek41StreamParser.new(opts: DialectParserOpts) -> DeepSeek41StreamParser {
+    DeepSeek41StreamParser {
+        state: if opts.start_in_reasoning { .Reasoning } else { .Content },
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools: opts.parse_tools,
+    }
+}
+
+pub fn DeepSeek41StreamParser.seed_forced_opening(mut p: DeepSeek41StreamParser, opening: str) {
+    if opening.is_empty() { return }
+    let calls_open_s: str = "<｜DSML｜ calls>"
+    let calls_open: [u8] = calls_open_s
+    if slice_starts_with(opening, 0u64, calls_open) {
+        p.state = .Call
+        p.buf.clear()
+        let ob: [u8] = opening
+        p.buf.push_bytes(ob[calls_open.len()..ob.len()])
+    } else {
+        p.buf.push_str(opening)
+    }
+}
+
+priv fn ds41_parse_block(body: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    let inv_open_s: str = "<｜DSML｜ invoke name=\""
+    let inv_close_s: str = "</｜DSML｜ invoke>"
+    let par_open_s: str = "<｜DSML｜ parameter name=\""
+    let par_close_s: str = "</｜DSML｜ parameter>"
+    let inv_open: [u8] = inv_open_s
+    let inv_close: [u8] = inv_close_s
+    let par_open: [u8] = par_open_s
+    let par_close: [u8] = par_close_s
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        let ip = std.bytes.find(body, pos, body.len(), inv_open)
+        if ip >= body.len() { break }
+        let nstart = ip + inv_open.len()
+        let nend = body.find_byte(nstart, body.len(), '"')
+        if nend >= body.len() || nend + 1u64 >= body.len() || body[nend + 1u64] != '>' { break }
+        let fname = std.text.from_utf8_lossy(body[nstart..nend])
+        let iend = std.bytes.find(body, nend + 2u64, body.len(), inv_close)
+        if iend >= body.len() { break }
+        let args_b = std.bytes.Bytes.with_capacity(128u64)
+        args_b.push_byte('{')
+        let first = true
+        let pcur = nend + 2u64
+        while pcur < iend {
+            let pp = std.bytes.find(body, pcur, iend, par_open)
+            if pp >= iend { break }
+            let ks = pp + par_open.len()
+            let ke = body.find_byte(ks, iend, '"')
+            if ke >= iend { break }
+            let pkey = std.text.from_utf8_lossy(body[ks..ke])
+            let flag_tag: [u8] = b"\" string=\""
+            if !slice_starts_with(body, ke, flag_tag) { break }
+            let fs = ke + flag_tag.len()
+            let is_str = slice_starts_with(body, fs, b"true\">")
+            let vs = if is_str { fs + 6u64 } else if slice_starts_with(body, fs, b"false\">") { fs + 7u64 } else { break }
+            let vend = std.bytes.find(body, vs, iend, par_close)
+            if vend >= iend { break }
+            if !first { args_b.push_byte(',') }
+            first = false
+            std.json.push_str(mut args_b, pkey)
+            args_b.push_byte(':')
+            let raw_v = body[vs..vend]
+            if is_str {
+                std.json.push_str(mut args_b, std.text.from_utf8_lossy(raw_v))
+            } else if is_valid_complete_json(trim_ws_slice(raw_v)) {
+                args_b.push_bytes(trim_ws_slice(raw_v))
+            } else {
+                std.json.push_str(mut args_b, std.text.from_utf8_lossy(raw_v))
+            }
+            pcur = vend + par_close.len()
+        }
+        args_b.push_byte('}')
+        if !fname.is_empty() { emit_canonical_call(fname, args_b.view_of(), emit) }
+        pos = iend + inv_close.len()
+    }
+}
+
+priv fn ds41_step(mut p: DeepSeek41StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let calls_open_s: str = "<｜DSML｜ calls>"
+    let calls_close_s: str = "</｜DSML｜ calls>"
+    let calls_open: [u8] = calls_open_s
+    let calls_close: [u8] = calls_close_s
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    match p.state {
+        .Reasoning => {
+            let te = std.bytes.find(buf, 0u64, buf.len(), b"</think>")
+            let co = if p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), calls_open) } else { buf.len() }
+            if te < buf.len() && te < co {
+                if te > 0u64 { emit(.Reasoning, buf[0u64..te]) }
+                p.buf.consume(te + 8u64)
+                p.state = .Content
+                return true
+            }
+            if co < buf.len() {
+                if co > 0u64 { emit(.Reasoning, trim_ws_slice(buf[0u64..co])) }
+                p.buf.consume(co + calls_open.len())
+                p.state = .Call
+                return true
+            }
+            let hold = max_u64(partial_suffix_len(buf, b"</think>"), partial_suffix_len(buf, calls_open))
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(.Reasoning, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Content => {
+            let co = if p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), calls_open) } else { buf.len() }
+            if co < buf.len() {
+                let end_c = co
+                while end_c > 0u64 && buf[end_c - 1u64] == '\n' { end_c -= 1u64 }
+                if end_c > 0u64 { emit(.Content, buf[0u64..end_c]) }
+                p.buf.consume(co + calls_open.len())
+                p.state = .Call
+                return true
+            }
+            let hold = if p.parse_tools { partial_suffix_len(buf, calls_open) } else { 0u64 }
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(.Content, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Call => {
+            let ce = std.bytes.find(buf, 0u64, buf.len(), calls_close)
+            if ce >= buf.len() { return false }
+            ds41_parse_block(buf[0u64..ce], emit)
+            p.buf.consume(ce + calls_close.len())
+            p.state = .Content
+            true
+        }
+    }
+}
+
+pub fn DeepSeek41StreamParser.feed(mut p: DeepSeek41StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    while ds41_step(mut p, emit) {}
+}
+
+pub fn DeepSeek41StreamParser.finish(mut p: DeepSeek41StreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    while ds41_step(mut p, emit) {}
+    if p.buf.len() > 0u64 {
+        match p.state {
+            .Reasoning => emit(.Reasoning, p.buf.view_of())
+            .Content => emit(.Content, p.buf.view_of())
+            .Call => ()
+        }
+        p.buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. GLM-5.3-Flash & Hy4-flash Shared `<arg_key>/<arg_value>` XML Parser
+// ---------------------------------------------------------------------------
+
+priv struct ArgKvTags {
+    think_open: str
+    think_close: str
+    calls_open: str
+    calls_close: str
+    call_open: str
+    call_close: str
+    key_open: str
+    key_close: str
+    val_open: str
+    val_close: str
+}
+
+priv fn glm_tags() -> ArgKvTags {
+    ArgKvTags {
+        think_open: "<think>",
+        think_close: "</think>",
+        calls_open: "",
+        calls_close: "",
+        call_open: "<tool_call>",
+        call_close: "</tool_call>",
+        key_open: "<arg_key>",
+        key_close: "</arg_key>",
+        val_open: "<arg_value>",
+        val_close: "</arg_value>",
+    }
+}
+
+priv fn hy4_tags(suffix: str) -> ArgKvTags {
+    let sfx = if suffix.is_empty() { ":opensource" } else { suffix }
+    ArgKvTags {
+        think_open: "<think$sfx>",
+        think_close: "</think$sfx>",
+        calls_open: "<tool_calls$sfx>",
+        calls_close: "</tool_calls$sfx>",
+        call_open: "<tool_call$sfx>",
+        call_close: "</tool_call$sfx>",
+        key_open: "<arg_key$sfx>",
+        key_close: "</arg_key$sfx>",
+        val_open: "<arg_value$sfx>",
+        val_close: "</arg_value$sfx>",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum KvParseState {
+    Reasoning
+    Content
+    Call
+}
+
+pub struct ArgKvStreamParser {
+    tags: ArgKvTags
+    state: KvParseState
+    buf: std.bytes.Bytes
+    parse_tools: bool
+    lead: bool
+    tools: Vec<ToolDef>
+}
+
+pub fn ArgKvStreamParser.new_glm(opts: DialectParserOpts, tools: [ToolDef]) -> ArgKvStreamParser {
+    let copied: Vec<ToolDef> = []
+    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+    ArgKvStreamParser {
+        tags: glm_tags(),
+        state: if opts.start_in_reasoning { .Reasoning } else { .Content },
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools: opts.parse_tools,
+        lead: true,
+        tools: copied,
+    }
+}
+
+pub fn ArgKvStreamParser.new_hy4(opts: DialectParserOpts, tools: [ToolDef]) -> ArgKvStreamParser {
+    let copied: Vec<ToolDef> = []
+    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+    ArgKvStreamParser {
+        tags: hy4_tags(opts.hytk_suffix),
+        state: if opts.start_in_reasoning { .Reasoning } else { .Content },
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools: opts.parse_tools,
+        lead: false,
+        tools: copied,
+    }
+}
+
+pub fn ArgKvStreamParser.seed_forced_opening(mut p: ArgKvStreamParser, opening: str) {
+    if opening.is_empty() { return }
+    let opener: [u8] = if !p.tags.calls_open.is_empty() { p.tags.calls_open } else { p.tags.call_open }
+    if slice_starts_with(opening, 0u64, opener) {
+        p.state = .Call
+        p.buf.clear()
+        let ob: [u8] = opening
+        p.buf.push_bytes(ob[opener.len()..ob.len()])
+    } else {
+        p.buf.push_str(opening)
+    }
+}
+
+priv fn parse_one_argkv_call(body: [u8], tags: ArgKvTags, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    let k_open: [u8] = tags.key_open
+    let k_close: [u8] = tags.key_close
+    let v_open: [u8] = tags.val_open
+    let v_close: [u8] = tags.val_close
+    let first_k = std.bytes.find(body, 0u64, body.len(), k_open)
+    let name_end = if first_k < body.len() { first_k } else { body.len() }
+    let fname = std.text.from_utf8_lossy(trim_ws_slice(body[0u64..name_end]))
+    if fname.is_empty() { return }
+    let schema = find_tool_schema_json(tools, fname)
+    let args_b = std.bytes.Bytes.with_capacity(128u64)
+    args_b.push_byte('{')
+    let first = true
+    let pos = first_k
+    while pos < body.len() {
+        let kp = std.bytes.find(body, pos, body.len(), k_open)
+        if kp >= body.len() { break }
+        let ke = std.bytes.find(body, kp + k_open.len(), body.len(), k_close)
+        if ke >= body.len() { break }
+        let key = std.text.from_utf8_lossy(trim_ws_slice(body[(kp + k_open.len())..ke]))
+        let vp = std.bytes.find(body, ke + k_close.len(), body.len(), v_open)
+        if vp >= body.len() { break }
+        let ve = std.bytes.find(body, vp + v_open.len(), body.len(), v_close)
+        if ve >= body.len() { break }
+        if !first { args_b.push_byte(',') }
+        first = false
+        std.json.push_str(mut args_b, key)
+        args_b.push_byte(':')
+        let raw_v = body[(vp + v_open.len())..ve]
+        let vs: u64 = 0u64
+        let vend: u64 = raw_v.len()
+        while vs < vend && raw_v[vs] == '\n' { vs += 1u64 }
+        while vend > vs && raw_v[vend - 1u64] == '\n' { vend -= 1u64 }
+        let kind = classify_param_schema(schema, key)
+        push_encoded_param_value(mut args_b, raw_v[vs..vend], kind)
+        pos = ve + v_close.len()
+    }
+    args_b.push_byte('}')
+    emit_canonical_call(fname, args_b.view_of(), emit)
+}
+
+priv fn argkv_step(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    let has_wrapper = !p.tags.calls_open.is_empty()
+    let opener: [u8] = if has_wrapper { p.tags.calls_open } else { p.tags.call_open }
+    let th_open: [u8] = p.tags.think_open
+    let th_close: [u8] = p.tags.think_close
+    match p.state {
+        .Reasoning => {
+            if slice_starts_with(buf, 0u64, th_open) {
+                p.buf.consume(th_open.len())
+                return true
+            }
+            let te = std.bytes.find(buf, 0u64, buf.len(), th_close)
+            let co = if has_wrapper && p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), opener) } else { buf.len() }
+            if te < buf.len() && te <= co {
+                if te > 0u64 { emit(.Reasoning, buf[0u64..te]) }
+                p.buf.consume(te + th_close.len())
+                p.state = .Content
+                return true
+            }
+            if co < buf.len() {
+                if co > 0u64 { emit(.Reasoning, buf[0u64..co]) }
+                p.buf.consume(co + opener.len())
+                p.state = .Call
+                return true
+            }
+            let hold = max_u64(partial_suffix_len(buf, th_close), partial_suffix_len(buf, opener))
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(.Reasoning, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Content => {
+            if p.lead {
+                let s0 = 0u64
+                while s0 < buf.len() && buf[s0] == '\n' { s0 += 1u64 }
+                if s0 > 0u64 { p.buf.consume(s0); return true }
+            }
+            let tp = std.bytes.find(buf, 0u64, buf.len(), th_open)
+            let co = if p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), opener) } else { buf.len() }
+            if tp < buf.len() && tp < co {
+                if tp > 0u64 { p.lead = false; emit(.Content, buf[0u64..tp]) }
+                p.buf.consume(tp + th_open.len())
+                p.state = .Reasoning
+                return true
+            }
+            if co < buf.len() {
+                let end_c = co
+                while end_c > 0u64 && buf[end_c - 1u64] == '\n' { end_c -= 1u64 }
+                if end_c > 0u64 { p.lead = false; emit(.Content, buf[0u64..end_c]) }
+                p.buf.consume(co + opener.len())
+                p.state = .Call
+                return true
+            }
+            let hold = max_u64(partial_suffix_len(buf, th_open), if p.parse_tools { partial_suffix_len(buf, opener) } else { 0u64 })
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                p.lead = false
+                emit(.Content, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Call => {
+            if has_wrapper {
+                let wclose: [u8] = p.tags.calls_close
+                let c_open: [u8] = p.tags.call_open
+                let c_close: [u8] = p.tags.call_close
+                let we = std.bytes.find(buf, 0u64, buf.len(), wclose)
+                if we >= buf.len() { return false }
+                let block = buf[0u64..we]
+                let pos: u64 = 0u64
+                while pos < block.len() {
+                    let cp = std.bytes.find(block, pos, block.len(), c_open)
+                    if cp >= block.len() { break }
+                    let ce = std.bytes.find(block, cp + c_open.len(), block.len(), c_close)
+                    if ce >= block.len() { break }
+                    parse_one_argkv_call(block[(cp + c_open.len())..ce], p.tags, p.tools, emit)
+                    pos = ce + c_close.len()
+                }
+                p.buf.consume(we + wclose.len())
+                p.state = .Content
+                true
+            } else {
+                let c_close: [u8] = p.tags.call_close
+                let ce = std.bytes.find(buf, 0u64, buf.len(), c_close)
+                if ce >= buf.len() { return false }
+                parse_one_argkv_call(buf[0u64..ce], p.tags, p.tools, emit)
+                p.buf.consume(ce + c_close.len())
+                p.state = .Content
+                true
+            }
+        }
+    }
+}
+
+pub fn ArgKvStreamParser.feed(mut p: ArgKvStreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    while argkv_step(mut p, emit) {}
+}
+
+pub fn ArgKvStreamParser.finish(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    while argkv_step(mut p, emit) {}
+    if p.buf.len() > 0u64 {
+        match p.state {
+            .Reasoning => emit(.Reasoning, p.buf.view_of())
+            .Content => emit(.Content, p.buf.view_of())
+            .Call => ()
+        }
+        p.buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Inkling 2 Mini Streaming Output Parser (`Inkling2Parser` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum InkState {
+    Between
+    Reasoning
+    Content
+    Name
+    Call
+}
+
+pub struct Inkling2StreamParser {
+    state: InkState
+    buf: std.bytes.Bytes
+    parse_tools: bool
+    pending_name: str
+}
+
+pub fn Inkling2StreamParser.new(parse_tools: bool) -> Inkling2StreamParser {
+    Inkling2StreamParser {
+        state: .Between,
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools,
+        pending_name: "",
+    }
+}
+
+pub fn Inkling2StreamParser.seed_forced_opening(mut p: Inkling2StreamParser, opening: str) {
+    if opening.is_empty() { return }
+    p.state = .Between
+    p.buf.clear()
+    p.buf.push_str(opening)
+}
+
+priv fn ink_step(mut p: Inkling2StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let hdr: [u8] = b"<|message_model|>"
+    let end: [u8] = b"<|end_message|>"
+    let thk: [u8] = b"<|content_thinking|>"
+    let txt: [u8] = b"<|content_text|>"
+    let terr: [u8] = b"<|content_tool_error|>"
+    let ttxt: [u8] = b"<|content_invoke_tool_text|>"
+    let tjson: [u8] = b"<|content_invoke_tool_json|>"
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    match p.state {
+        .Between => {
+            if slice_starts_with(buf, 0u64, end) { p.buf.consume(end.len()); return true }
+            if slice_starts_with(buf, 0u64, tjson) {
+                p.pending_name = ""
+                p.buf.consume(tjson.len())
+                p.state = if p.parse_tools { .Call } else { .Content }
+                return true
+            }
+            if !slice_starts_with(buf, 0u64, hdr) {
+                if is_prefix_of_tag(buf, 0u64, hdr) || is_prefix_of_tag(buf, 0u64, tjson) || is_prefix_of_tag(buf, 0u64, end) {
+                    return false
+                }
+                let sh = std.bytes.find(buf, 0u64, buf.len(), hdr)
+                let st = std.bytes.find(buf, 0u64, buf.len(), tjson)
+                let se = std.bytes.find(buf, 0u64, buf.len(), end)
+                let stray = if sh < st { sh } else { st }
+                if se < stray { stray = se }
+                if stray < buf.len() {
+                    if stray > 0u64 { emit(.Content, buf[0u64..stray]) }
+                    p.buf.consume(stray)
+                    return true
+                }
+                let hold = max_u64(partial_suffix_len(buf, hdr), max_u64(partial_suffix_len(buf, tjson), partial_suffix_len(buf, end)))
+                if buf.len() > hold {
+                    let safe = buf.len() - hold
+                    emit(.Content, buf[0u64..safe])
+                    p.buf.consume(safe)
+                }
+                return false
+            }
+            let rest = buf[hdr.len()..buf.len()]
+            if slice_starts_with(rest, 0u64, tjson) {
+                p.pending_name = ""
+                p.buf.consume(hdr.len() + tjson.len())
+                p.state = if p.parse_tools { .Call } else { .Content }
+                return true
+            }
+            if slice_starts_with(rest, 0u64, thk) { p.buf.consume(hdr.len() + thk.len()); p.state = .Reasoning; return true }
+            if slice_starts_with(rest, 0u64, txt) { p.buf.consume(hdr.len() + txt.len()); p.state = .Content; return true }
+            if slice_starts_with(rest, 0u64, terr) { p.buf.consume(hdr.len() + terr.len()); p.state = .Content; return true }
+            if slice_starts_with(rest, 0u64, ttxt) { p.buf.consume(hdr.len() + ttxt.len()); p.state = .Content; return true }
+            if is_prefix_of_tag(rest, 0u64, thk) || is_prefix_of_tag(rest, 0u64, txt) || is_prefix_of_tag(rest, 0u64, terr) || is_prefix_of_tag(rest, 0u64, ttxt) || is_prefix_of_tag(rest, 0u64, tjson) {
+                return false
+            }
+            if rest.len() == 0u64 { return false }
+            p.buf.consume(hdr.len())
+            p.state = if p.parse_tools { .Name } else { .Content }
+            true
+        }
+        .Reasoning | .Content => {
+            let kind: ChannelKind = if p.state is .Reasoning { .Reasoning } else { .Content }
+            let pe = std.bytes.find(buf, 0u64, buf.len(), end)
+            let ph = std.bytes.find(buf, 0u64, buf.len(), hdr)
+            let pt = std.bytes.find(buf, 0u64, buf.len(), tjson)
+            let cut = if ph < pt { ph } else { pt }
+            if cut < buf.len() && (pe >= buf.len() || cut < pe) {
+                if cut > 0u64 { emit(kind, buf[0u64..cut]) }
+                p.buf.consume(cut)
+                p.state = .Between
+                return true
+            }
+            if pe < buf.len() {
+                if pe > 0u64 { emit(kind, buf[0u64..pe]) }
+                p.buf.consume(pe + end.len())
+                p.state = .Between
+                return true
+            }
+            let hold = max_u64(partial_suffix_len(buf, end), max_u64(partial_suffix_len(buf, hdr), partial_suffix_len(buf, tjson)))
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(kind, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Name => {
+            let at = std.bytes.find(buf, 0u64, buf.len(), tjson)
+            let pe = std.bytes.find(buf, 0u64, buf.len(), end)
+            let ph = std.bytes.find(buf, 0u64, buf.len(), hdr)
+            let cut = if pe < ph { pe } else { ph }
+            if cut < buf.len() && (at >= buf.len() || cut < at) {
+                if cut > 0u64 { emit(.Content, buf[0u64..cut]) }
+                p.buf.consume(if cut == pe { cut + end.len() } else { cut })
+                p.state = .Between
+                return true
+            }
+            if at >= buf.len() { return false }
+            p.pending_name = std.text.from_utf8_lossy(trim_ws_slice(buf[0u64..at]))
+            p.buf.consume(at + tjson.len())
+            p.state = .Call
+            true
+        }
+        .Call => {
+            let pe = std.bytes.find(buf, 0u64, buf.len(), end)
+            if pe >= buf.len() { return false }
+            let raw = trim_ws_slice(buf[0u64..pe])
+            let emitted = try {
+                let cur = std.json.Cursor.new(raw)
+                if cur.kind()? is .Object {
+                    let fname = match cur.opt_str("name")? {
+                        .Some(n) => if !n.is_empty() { n } else { p.pending_name.clone() }
+                        .None => p.pending_name.clone()
+                    }
+                    let empty_obj: [u8] = b"{}"
+                    let args_raw: [u8] = match cur.opt_field("args")? {
+                        .Some(ac) => ac.raw()?
+                        .None => match cur.opt_field("arguments")? {
+                            .Some(ac2) => ac2.raw()?
+                            .None => empty_obj
+                        }
+                    }
+                    if !fname.is_empty() {
+                        emit_canonical_call(fname, args_raw, emit)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !emitted && raw.len() > 0u64 {
+                emit(.Content, raw)
+            }
+            p.pending_name = ""
+            p.buf.consume(pe + end.len())
+            p.state = .Between
+            true
+        }
+    }
+}
+
+pub fn Inkling2StreamParser.feed(mut p: Inkling2StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    while ink_step(mut p, emit) {}
+}
+
+pub fn Inkling2StreamParser.finish(mut p: Inkling2StreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    while ink_step(mut p, emit) {}
+    if p.buf.len() > 0u64 {
+        match p.state {
+            .Reasoning => emit(.Reasoning, p.buf.view_of())
+            .Content | .Name => emit(.Content, p.buf.view_of())
+            .Between => {
+                if !p.buf.view_of().eq(b"<|message_model|>") {
+                    emit(.Content, p.buf.view_of())
+                }
+            }
+            .Call => ()
+        }
+        p.buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ERNIE-5.5-Flash Streaming Output Parser (`Ernie55Parser` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum ErnieState {
+    Reasoning
+    Content
+    Call
+}
+
+pub struct Ernie55StreamParser {
+    state: ErnieState
+    buf: std.bytes.Bytes
+    parse_tools: bool
+    tools: Vec<ToolDef>
+}
+
+pub fn Ernie55StreamParser.new(opts: DialectParserOpts, tools: [ToolDef]) -> Ernie55StreamParser {
+    let copied: Vec<ToolDef> = []
+    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+    Ernie55StreamParser {
+        state: if opts.start_in_reasoning { .Reasoning } else { .Content },
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        parse_tools: opts.parse_tools,
+        tools: copied,
+    }
+}
+
+pub fn Ernie55StreamParser.seed_forced_opening(mut p: Ernie55StreamParser, opening: str) {
+    let opener: [u8] = b"<ernie:tool_call>"
+    if slice_starts_with(opening, 0u64, opener) {
+        p.state = .Call
+        p.buf.clear()
+        let ob: [u8] = opening
+        p.buf.push_bytes(ob[opener.len()..ob.len()])
+    } else {
+        p.buf.push_str(opening)
+    }
+}
+
+priv fn ernie_parse_block(body: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    let inv_open: [u8] = b"<invoke"
+    let inv_close: [u8] = b"</invoke>"
+    let par_open: [u8] = b"<parameter"
+    let par_close: [u8] = b"</parameter>"
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        let ip = std.bytes.find(body, pos, body.len(), inv_open)
+        if ip >= body.len() { break }
+        let gt = body.find_byte(ip + inv_open.len(), body.len(), '>')
+        if gt >= body.len() { break }
+        let iend = std.bytes.find(body, gt + 1u64, body.len(), inv_close)
+        if iend >= body.len() { break }
+        let head = body[ip..gt]
+        let key: [u8] = b"name=\""
+        let kp = std.bytes.find(head, 0u64, head.len(), key)
+        if kp < head.len() {
+            let ve = head.find_byte(kp + key.len(), head.len(), '"')
+            if ve < head.len() && ve > kp + key.len() {
+                let fname = std.text.from_utf8_lossy(head[(kp + key.len())..ve])
+                let schema = find_tool_schema_json(tools, fname)
+                let args_b = std.bytes.Bytes.with_capacity(128u64)
+                args_b.push_byte('{')
+                let first = true
+                let pcur = gt + 1u64
+                while pcur < iend {
+                    let pp = std.bytes.find(body, pcur, iend, par_open)
+                    if pp >= iend { break }
+                    let pgt = body.find_byte(pp + par_open.len(), iend, '>')
+                    if pgt >= iend { break }
+                    let pend = std.bytes.find(body, pgt + 1u64, iend, par_close)
+                    if pend >= iend { break }
+                    let phead = body[pp..pgt]
+                    let pkp = std.bytes.find(phead, 0u64, phead.len(), key)
+                    if pkp < phead.len() {
+                        let pve = phead.find_byte(pkp + key.len(), phead.len(), '"')
+                        if pve < phead.len() && pve > pkp + key.len() {
+                            let pkey = std.text.from_utf8_lossy(phead[(pkp + key.len())..pve])
+                            if !first { args_b.push_byte(',') }
+                            first = false
+                            std.json.push_str(mut args_b, pkey)
+                            args_b.push_byte(':')
+                            let kind = classify_param_schema(schema, pkey)
+                            push_encoded_param_value(mut args_b, body[(pgt + 1u64)..pend], kind)
+                        }
+                    }
+                    pcur = pend + par_close.len()
+                }
+                args_b.push_byte('}')
+                emit_canonical_call(fname, args_b.view_of(), emit)
+            }
+        }
+        pos = iend + inv_close.len()
+    }
+}
+
+priv fn ernie_step(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let th_open: [u8] = b"<ernie:think>"
+    let th_close: [u8] = b"</ernie:think>"
+    let c_open: [u8] = b"<ernie:tool_call>"
+    let c_close: [u8] = b"</ernie:tool_call>"
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    match p.state {
+        .Reasoning | .Content => {
+            let is_r = p.state is .Reasoning
+            let kind: ChannelKind = if is_r { .Reasoning } else { .Content }
+            let p_th = std.bytes.find(buf, 0u64, buf.len(), if is_r { th_close } else { th_open })
+            let p_co = if p.parse_tools { std.bytes.find(buf, 0u64, buf.len(), c_open) } else { buf.len() }
+            if p_th < buf.len() && p_th <= p_co {
+                if p_th > 0u64 { emit(kind, buf[0u64..p_th]) }
+                p.buf.consume(p_th + (if is_r { th_close.len() } else { th_open.len() }))
+                p.state = if is_r { .Content } else { .Reasoning }
+                return true
+            }
+            if p_co < buf.len() {
+                if p_co > 0u64 { emit(kind, buf[0u64..p_co]) }
+                p.buf.consume(p_co + c_open.len())
+                p.state = .Call
+                return true
+            }
+            let h1 = partial_suffix_len(buf, if is_r { th_close } else { th_open })
+            let h2 = if p.parse_tools { partial_suffix_len(buf, c_open) } else { 0u64 }
+            let hold = max_u64(h1, h2)
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                emit(kind, buf[0u64..safe])
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Call => {
+            let ce = std.bytes.find(buf, 0u64, buf.len(), c_close)
+            if ce >= buf.len() { return false }
+            ernie_parse_block(buf[0u64..ce], p.tools, emit)
+            p.buf.consume(ce + c_close.len())
+            p.state = .Content
+            true
+        }
+    }
+}
+
+pub fn Ernie55StreamParser.feed(mut p: Ernie55StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    while ernie_step(mut p, emit) {}
+}
+
+pub fn Ernie55StreamParser.finish(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    while ernie_step(mut p, emit) {}
+    if p.buf.len() > 0u64 {
+        match p.state {
+            .Reasoning => emit(.Reasoning, p.buf.view_of())
+            .Content => emit(.Content, p.buf.view_of())
+            .Call => ()
+        }
+        p.buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Multi-Dialect Streaming Output Parser
+// ---------------------------------------------------------------------------
+
+pub struct DialectParserOpts {
+    pub format: ChatFormat = .Qwen4
+    pub start_in_reasoning: bool = false
+    pub parse_tools: bool = false
+    pub by_id: bool = false
+    pub json_answer: bool = false
+    pub hytk_suffix: str = ""
+}
+
+pub enum DialectOutputParser {
+    Empty
+    Standard { inner: StreamOutputParser }
+    MuseGlimmer { inner: GlimmerStreamParser }
+    Mistral5 { inner: Mistral5StreamParser }
+    Gemma4 { inner: Gemma4StreamParser }
+    DeepSeek41 { inner: DeepSeek41StreamParser }
+    ArgKv { inner: ArgKvStreamParser }
+    Inkling2 { inner: Inkling2StreamParser }
+    Ernie55 { inner: Ernie55StreamParser }
+}
+
+pub fn DialectOutputParser.new(opts: DialectParserOpts, tools: [ToolDef]) -> DialectOutputParser {
+    match opts.format {
+        .MuseGlimmer => .MuseGlimmer {
+            inner: GlimmerStreamParser.new(opts, tools),
+        }
+        .Mistral5 => .Mistral5 {
+            inner: Mistral5StreamParser.new(opts.by_id),
+        }
+        .Gemma4 => .Gemma4 {
+            inner: Gemma4StreamParser.new(opts),
+        }
+        .DeepSeek41 => .DeepSeek41 {
+            inner: DeepSeek41StreamParser.new(opts),
+        }
+        .Glm5Next => .ArgKv {
+            inner: ArgKvStreamParser.new_glm(opts, tools),
+        }
+        .Hy4Flash => .ArgKv {
+            inner: ArgKvStreamParser.new_hy4(opts, tools),
+        }
+        .Inkling2 => .Inkling2 {
+            inner: Inkling2StreamParser.new(opts.parse_tools),
+        }
+        .Ernie55 => .Ernie55 {
+            inner: Ernie55StreamParser.new(opts, tools),
+        }
+        .Qwen => .Standard {
+            inner: StreamOutputParser.new(ParserOpts {
+                start_in_reasoning: opts.start_in_reasoning,
+                parse_tools: opts.parse_tools,
+                by_id: false,
+            }),
+        }
+        _ => .Standard {
+            inner: StreamOutputParser.new(ParserOpts {
+                start_in_reasoning: opts.start_in_reasoning,
+                parse_tools: opts.parse_tools,
+                by_id: opts.by_id,
+            }),
+        }
+    }
+}
+
+pub fn DialectOutputParser.seed_forced_opening(mut p: DialectOutputParser, opening: str) {
+    if opening.is_empty() { return }
+    let cur = std.mem.replace(mut p, .Empty)
+    p = match move cur {
+        .Empty => .Empty
+        .Standard { inner } => { inner.seed_forced_opening(opening); .Standard { inner } }
+        .MuseGlimmer { inner } => { inner.seed_forced_opening(opening); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { inner.seed_forced_opening(opening); .Mistral5 { inner } }
+        .Gemma4 { inner } => { inner.seed_forced_opening(opening); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { inner.seed_forced_opening(opening); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { inner.seed_forced_opening(opening); .ArgKv { inner } }
+        .Inkling2 { inner } => { inner.seed_forced_opening(opening); .Inkling2 { inner } }
+        .Ernie55 { inner } => { inner.seed_forced_opening(opening); .Ernie55 { inner } }
+    }
+}
+
+pub fn DialectOutputParser.feed(mut p: DialectOutputParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    let cur = std.mem.replace(mut p, .Empty)
+    p = match move cur {
+        .Empty => .Empty
+        .Standard { inner } => { inner.feed(delta, emit); .Standard { inner } }
+        .MuseGlimmer { inner } => { inner.feed(delta, emit); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { inner.feed(delta, emit); .Mistral5 { inner } }
+        .Gemma4 { inner } => { inner.feed(delta, emit); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { inner.feed(delta, emit); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { inner.feed(delta, emit); .ArgKv { inner } }
+        .Inkling2 { inner } => { inner.feed(delta, emit); .Inkling2 { inner } }
+        .Ernie55 { inner } => { inner.feed(delta, emit); .Ernie55 { inner } }
+    }
+}
+
+pub fn DialectOutputParser.finish(mut p: DialectOutputParser, capped: bool, emit: (ChannelKind, [u8]) -> ()) {
+    let cur = std.mem.replace(mut p, .Empty)
+    p = match move cur {
+        .Empty => .Empty
+        .Standard { inner } => { inner.finish(emit); .Standard { inner } }
+        .MuseGlimmer { inner } => { inner.finish(emit); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { inner.finish_capped(capped, emit); .Mistral5 { inner } }
+        .Gemma4 { inner } => { inner.finish(emit); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { inner.finish(emit); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { inner.finish(emit); .ArgKv { inner } }
+        .Inkling2 { inner } => { inner.finish(emit); .Inkling2 { inner } }
+        .Ernie55 { inner } => { inner.finish(emit); .Ernie55 { inner } }
+    }
+}

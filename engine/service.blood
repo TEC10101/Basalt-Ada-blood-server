@@ -8,6 +8,16 @@ pub const CTRL_MARK_THINK_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x82u8]  // 
 pub const CTRL_MARK_CALL_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x87u8]   // U+F0E07 -> </tool_call>
 pub const CTRL_MARK_CALL_OPEN: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x88u8]    // U+F0E08 -> <tool_call>
 
+/// Muse Glimmer 1.5 framing control-token marks (matching Basalt-Ada `serve/models/museglimmer.py`).
+pub const CTRL_MARK_GLIM_START: [u8; 4] = [0xF3u8, 0xB2u8, 0x98u8, 0x82u8]   // U+F2602 -> <|start|>
+pub const CTRL_MARK_GLIM_MESSAGE: [u8; 4] = [0xF3u8, 0xB2u8, 0x98u8, 0x83u8] // U+F2603 -> <|message|>
+pub const CTRL_MARK_GLIM_EOM: [u8; 4] = [0xF3u8, 0xB2u8, 0x98u8, 0x84u8]     // U+F2604 -> <|eom|>
+pub const CTRL_MARK_GLIM_EOT: [u8; 4] = [0xF3u8, 0xB2u8, 0x98u8, 0x85u8]     // U+F2605 -> <|eot|>
+
+/// Mistral 5 Nano control-token marks (matching Basalt-Ada `serve/models/mistral5.py`).
+pub const CTRL_MARK_MIST_CALL: [u8; 4] = [0xF3u8, 0xB2u8, 0x9Cu8, 0x80u8]    // U+F2700 -> [TOOL_CALLS]
+pub const CTRL_MARK_MIST_ARGS: [u8; 4] = [0xF3u8, 0xB2u8, 0x9Cu8, 0x81u8]    // U+F2701 -> [ARGS]
+
 pub struct PromptSegment {
     pub text: str
     pub allow_special: bool
@@ -55,6 +65,8 @@ pub struct ModelInfo {
     pub ram_available_bytes: u64 = 0u64
     pub max_window: u32 = 1u32
     pub uses_control_marks: bool = false
+    pub hytk_suffix: str = ""
+    pub supports_logprobs: bool = false
 }
 
 @derive(Copy)
@@ -86,6 +98,7 @@ pub struct GenRequest {
     pub stop: Vec<str>
     pub enable_thinking: bool
     pub forced_after_think: str = ""
+    pub top_logprobs: i32 = -1i32
 }
 
 pub enum StepEvent {
@@ -96,6 +109,7 @@ pub enum StepEvent {
         draft_len: u32 = 1u32
         drafts_offered: u64 = 0u64
         drafts_accepted: u64 = 0u64
+        logprobs_json: str = ""
     }
     Done {
         finish_reason: str
@@ -240,6 +254,8 @@ priv struct SimFlight {
 priv struct SimState {
     next_id: u64
     model_id: str
+    arch: str
+    chat_format: str
     flights: Vec<SimFlight>
     trim_calls: u64
 }
@@ -270,13 +286,120 @@ priv fn build_sized_sim_tool_tokens(target_bytes: u64, n_chunks: u64) -> Vec<str
     toks
 }
 
+priv fn sim_tokens_for_arch(arch: str, req: GenRequest) -> Vec<str> {
+    if arch == "museglimmer" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                " to=self<|message|>Need to check status.txt<|eom|>",
+                "<|start|>assistant to=read<|message|><atem:function_calls>\n",
+                "<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">status.txt</atem:parameter>\n",
+                "</atem:invoke>\n</atem:function_calls><|eot|>",
+            ]
+        }
+        if req.prompt.contains("use_parallel_tools") {
+            return [
+                " to=self<|message|>Reading both<|eom|>",
+                "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke>\n</atem:function_calls><|eom|>",
+                "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\"><atem:parameter name=\"path\">b.txt</atem:parameter></atem:invoke>\n</atem:function_calls><|eot|>",
+            ]
+        }
+        if req.prompt.contains("sim_stop_test") {
+            return [" to=user<|message|>Hello ", "world ST", "OP ignored tail<|eot|>"]
+        }
+        return [
+            " to=self<|message|>Thinking briefly.<|eom|>",
+            "<|start|>assistant to=user<|message|>Hello ",
+            "from Muse Glimmer!<|eot|>",
+        ]
+    }
+    if arch == "mistral5" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "[THINK]Checking file.[/THINK]",
+                "[TOOL_CALLS]read[ARGS]{\"path\":\"status.txt\"}",
+            ]
+        }
+        if req.prompt.contains("use_parallel_tools") {
+            return [
+                "[THINK]Reading both.[/THINK]",
+                "[TOOL_CALLS]read[ARGS]{\"path\":\"a.txt\"}",
+                "[TOOL_CALLS]read[ARGS]{\"path\":\"b.txt\"}",
+            ]
+        }
+        if req.prompt.contains("sim_stop_test") {
+            return ["[THINK]Ok[/THINK]\nHello ", "world ST", "OP tail"]
+        }
+        return ["[THINK]Let me think.[/THINK]\nHello from Mistral 5!"]
+    }
+    if arch == "gemma4" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "<|channel>thought\nNeed file.\n<channel|>",
+                "<|tool_call>call:read{path:<|\"|>status.txt<|\"|>}<tool_call|>",
+            ]
+        }
+        return ["<|channel>thought\nThinking.\n<channel|>Hello from Gemma 4!"]
+    }
+    if arch == "deepseek41" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "Need file.</think>",
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">status.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ]
+        }
+        return ["Thinking.</think>Hello from DeepSeek-V4.1!"]
+    }
+    if arch == "glm5next" || arch == "glm5-next" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "Need file.</think>\n",
+                "<tool_call>read<arg_key>path</arg_key><arg_value>status.txt</arg_value></tool_call>",
+            ]
+        }
+        return ["Thinking.</think>\nHello from GLM-5.3!"]
+    }
+    if arch == "hy4flash" || arch == "hy_v4_flash" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "Need file.</think:opensource>",
+                "<tool_calls:opensource><tool_call:opensource>read<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>status.txt</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+            ]
+        }
+        return ["Thinking.</think:opensource>Hello from Hy4-flash!"]
+    }
+    if arch == "inkling2" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "<|message_model|><|content_thinking|>Need file.<|end_message|>",
+                "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"status.txt\"}}<|end_message|>",
+            ]
+        }
+        return [
+            "<|message_model|><|content_thinking|>Thinking.<|end_message|>",
+            "<|message_model|><|content_text|>Hello from Inkling 2!<|end_message|>",
+        ]
+    }
+    if arch == "ernie55" {
+        if req.prompt.contains("use_xml_tool") || req.prompt.contains("use_tool") {
+            return [
+                "Need file.</ernie:think>",
+                "<ernie:tool_call>\n<invoke name=\"read\"><parameter name=\"path\">status.txt</parameter></invoke>\n</ernie:tool_call>",
+            ]
+        }
+        return ["Thinking.</ernie:think>Hello from ERNIE 5.5!"]
+    }
+    default_sim_tokens(req)
+}
+
 priv fn default_sim_tokens(req: GenRequest) -> Vec<str> {
     match req.grammar {
         .JsonObject | .JsonSchema { .. } => {
             ["{\"status\":", "\"ok\",", "\"engine\":", "\"basalt-blood\"}"]
         }
         _ => {
-            if req.prompt.contains("sim_write_100") {
+            if req.prompt.contains("sim_stop_test") {
+                ["</think>Hello ", "world ST", "OP ignored tail"]
+            } else if req.prompt.contains("sim_write_100") {
                 // Emits 100 numbered lines across 100+ token steps (> pkg/http's EXCHANGE_MAX_EMPTY_PULLS=64)
                 let toks: Vec<str> = Vec.with_capacity<str>(110u64)
                 toks.push("Need to write 100 numbered lines to test.txt.</think>")
@@ -352,17 +475,157 @@ priv fn default_sim_tokens(req: GenRequest) -> Vec<str> {
     }
 }
 
-priv fn sim_state_mutex(model_id: str) -> std.sync.Mutex<SimState> {
+priv fn sim_state_mutex(model_id: str, arch: str, chat_format: str) -> std.sync.Mutex<SimState> {
     std.sync.Mutex.new(SimState {
         next_id: 1u64,
         model_id: model_id.clone(),
+        arch: arch.clone(),
+        chat_format: chat_format.clone(),
         flights: [],
         trim_calls: 0u64,
     })
 }
 
+pub layer Engine.SimWithDialect(model_id: str, arch: str, chat_format: str): Engine {
+    let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id, arch, chat_format)
+
+    fn info() -> ModelInfo {
+        let (mid, a, cf) = state.with { s => (s.model_id.clone(), s.arch.clone(), s.chat_format.clone()) }
+        ModelInfo {
+            model_id: mid,
+            arch: a.clone(),
+            chat_format: cf,
+            backend_name: "basalt-blood-sim",
+            n_layers: 40u64,
+            n_embd: 2048u64,
+            n_vocab: 151_936u64,
+            context_length: 32_768u64,
+            loaded: true,
+            vram_used_mib: 0u64,
+            vram_total_mib: 16_376u64,
+            ram_used_mib: 4u64,
+            quant: "SIM",
+            kv_format: "int8",
+            n_expert: 0u64,
+            n_expert_used: 0u64,
+            expert_slots: 0u64,
+            expert_total: 0u64,
+            vram_used_bytes: 0u64,
+            vram_total_bytes: 16_376u64 * 1024u64 * 1024u64,
+            kv_mapped_bytes: 0u64,
+            expert_vram_bytes: 0u64,
+            ram_total_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+            ram_available_bytes: 48u64 * 1024u64 * 1024u64 * 1024u64,
+            hytk_suffix: if a == "hy4flash" || a == "hy_v4_flash" { ":opensource" } else { "" },
+        }
+    }
+
+    fn start(req: GenRequest) -> u64 fails { EngineError } {
+        let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
+        let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
+        let cur_arch = state.with { s => s.arch.clone() }
+        let toks = sim_tokens_for_arch(cur_arch, req)
+        let now = std.perf.now_ns()
+        state.with { mut s =>
+            let id = s.next_id
+            s.next_id += 1u64
+            s.flights.push(SimFlight {
+                id,
+                tokens: toks,
+                cursor: 0u64,
+                max_tokens: max_t,
+                prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
+                cancelled: false,
+                started_ns: now,
+            })
+            id
+        }
+    }
+
+    fn next_step(handle: u64) -> StepEvent {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    if s.flights[i].cancelled {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: s.flights[i].cursor.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    let cur = s.flights[i].cursor
+                    if cur >= s.flights[i].max_tokens.to_u64() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "length",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    if cur >= s.flights[i].tokens.len() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    let tok_text = s.flights[i].tokens[cur].clone()
+                    s.flights[i].cursor = cur + 1u64
+                    return .Token { token_id: (1000u64 + cur).to_i32(), text: tok_text }
+                }
+            }
+            .Failed { message: "unknown flight handle" }
+        }
+    }
+
+    fn cancel(handle: u64) {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    s.flights[i].cancelled = true
+                    break
+                }
+            }
+        }
+    }
+
+    fn release(handle: u64) {
+        state.with { mut s =>
+            let idx_opt: Option<u64> = .None
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    idx_opt = .Some(i)
+                    break
+                }
+            }
+            if idx_opt is .Some(idx) {
+                let last = s.flights.len() - 1u64
+                if idx != last {
+                    let tail = s.flights.pop() catch { std.NotFound {} => return }
+                    let _ = std.mem.replace(mut s.flights[idx], move tail)
+                } else {
+                    s.flights.truncate(last)
+                }
+            }
+        }
+    }
+
+    fn trim() -> TrimReport fails { EngineError } {
+        state.with { mut s => s.trim_calls += 1u64 }
+        TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }
+    }
+}
+
 pub layer Engine.Sim(model_id: str): Engine {
-    let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id)
+    let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id, "qwen4exp", "qwen4")
 
     fn info() -> ModelInfo {
         let mid = state.with { s => s.model_id.clone() }

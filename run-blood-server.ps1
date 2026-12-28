@@ -20,6 +20,7 @@ param(
     [int]$ExpertCache = 0,
     [int]$VramReserveMib = 700,
     [int]$Spec = 0,
+    [string]$Ablate = "",
     [switch]$NoResidentExperts,
     [switch]$Abliterated,
     [switch]$Sim
@@ -69,6 +70,9 @@ if ($Sim) {
         $argsList += "--no-resident-experts"
     } else {
         $argsList += "--resident-experts"
+    }
+    if ($Ablate) {
+        $argsList += @("--ablate", $Ablate)
     }
 }
 

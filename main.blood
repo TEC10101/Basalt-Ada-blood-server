@@ -14,6 +14,8 @@ priv struct CliOpts {
     spec: i32 = 0i32
     resident_experts: bool = true
     resident_budget_gib: u64 = 0u64
+    ablate_file: str = ""
+    sim_arch: str = "qwen4exp"
     sim_mode: bool = false
     bench_loopback: bool = false
     doctor_capi: bool = false
@@ -81,6 +83,12 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         } else if a == "--resident-budget-gib" && i + 1u64 < args.len() {
             opts.resident_budget_gib = std.num.parse_u64(args[i + 1u64]) ?? 0u64
             i += 2u64
+        } else if a == "--ablate" && i + 1u64 < args.len() {
+            opts.ablate_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--arch" && i + 1u64 < args.len() {
+            opts.sim_arch = args[i + 1u64].clone()
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -89,7 +97,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn usage_text() -> str {
-    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
+    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --ablate FILE           Runtime abliteration_edit.safetensors path (default: off)\n  --arch ARCH             Simulated architecture id for --sim (default: qwen4exp)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
 }
 
 pub fn main() -> u8 {
@@ -157,12 +165,13 @@ pub fn main() -> u8 {
 
             if opts.sim_mode {
                 let model_label = if opts.model_path.is_empty() { "basalt-blood-sim" } else { opts.model_path.clone() }
+                let sim_cf = if opts.sim_arch == "qwen4exp" { "qwen4" } else { opts.sim_arch.clone() }
                 return try {
                     let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?
                     defer basalt_blood.server.ServerRuntime.release(move rt)
                     provide {
                         http.SseHub.Memory(http.SseHubConfig {}),
-                        basalt_blood.engine.Engine.Sim(model_label),
+                        basalt_blood.engine.Engine.SimWithDialect(model_label, opts.sim_arch, sim_cf),
                         basalt_blood.server.BasaltExchangeShared(rt.share()),
                         basalt_blood.server.BasaltTicker(rt.share()),
                     } {
@@ -227,6 +236,7 @@ pub fn main() -> u8 {
                 spec: opts.spec,
                 resident_experts: opts.resident_experts,
                 resident_budget_gib: opts.resident_budget_gib,
+                ablate_file: opts.ablate_file,
             }
             try {
                 let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?

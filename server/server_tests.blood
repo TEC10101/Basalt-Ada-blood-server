@@ -602,3 +602,123 @@ test "BasaltExchange streams 100-line write and 1KB..128KB tool arguments cleanl
         assert s_bad_big.content.contains("日本語 🚀")
     }
 }
+
+test "BasaltExchange enforces client stop / stop_sequences, Anthropic tool history, OpenAI reasoning.effort, /apply-template, and validation" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.SimWithDialect("Muse-Glimmer-1.5-30B-STQ", "museglimmer", "museglimmer"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+
+        // 1. OpenAI streaming stop string split across chunks (`"ST" + "OP"`) never leaks
+        let r_stop_sse = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"stop\":[\"STOP\"],\"messages\":[{\"role\":\"user\",\"content\":\"sim_stop_test\"}]}"
+        ))
+        assert r_stop_sse.status == 200u16
+        let s_stop = reassemble_openai_sse(r_stop_sse.body_text()?)?
+        assert s_stop.saw_done
+        assert s_stop.content == "Hello world "
+        assert !s_stop.content.contains("ST")
+
+        // 2. OpenAI non-streaming stop string
+        let r_stop_ns = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"stop\":\"STOP\",\"messages\":[{\"role\":\"user\",\"content\":\"sim_stop_test\"}]}"
+        ))
+        assert r_stop_ns.status == 200u16
+        let ns_c = std.json.Cursor.new(r_stop_ns.body_text()?)
+        assert ns_c.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == "Hello world "
+
+        // 3. Anthropic stop_sequences streaming + non-streaming report stop_reason="stop_sequence"
+        let r_astop = srv.call(http.TestReq.post("/v1/messages").body_json(
+            "{\"max_tokens\":64,\"stream\":false,\"stop_sequences\":[\"STOP\"],\"messages\":[{\"role\":\"user\",\"content\":\"sim_stop_test\"}]}"
+        ))
+        assert r_astop.status == 200u16
+        let ac = std.json.Cursor.new(r_astop.body_text()?)
+        assert ac.field("stop_reason")?.as_str()? == "stop_sequence"
+        assert ac.field("stop_sequence")?.as_str()? == "STOP"
+        assert ac.field("content")?.index(0u64)?.field("text")?.as_str()? == "Hello world "
+
+        let r_astop_sse = srv.call(http.TestReq.post("/v1/messages").body_json(
+            "{\"max_tokens\":64,\"stream\":true,\"stop_sequences\":[\"STOP\"],\"messages\":[{\"role\":\"user\",\"content\":\"sim_stop_test\"}]}"
+        ))
+        assert r_astop_sse.status == 200u16
+        let asse = r_astop_sse.body_text()?
+        assert asse.contains("\"stop_reason\":\"stop_sequence\"")
+        assert asse.contains("\"stop_sequence\":\"STOP\"")
+        assert !asse.contains("ignored tail")
+
+        // 4. Anthropic full assistant tool_use + user tool_result history flattening & tool_choice
+        let r_anth_hist = srv.call(http.TestReq.post("/v1/messages").body_json(
+            "{\"max_tokens\":64,\"stream\":false,\"tools\":[{\"name\":\"read\",\"description\":\"Read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}],\"tool_choice\":{\"type\":\"any\"},\"output_config\":{\"effort\":\"medium\"},\"messages\":[{\"role\":\"user\",\"content\":\"Read a.txt\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Need file\"},{\"type\":\"text\",\"text\":\"Checking\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\",\"input\":{\"path\":\"a.txt\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"file ok\"}]}]}]}"
+        ))
+        assert r_anth_hist.status == 200u16
+
+        // 5. /apply-template honors nested reasoning.effort and current_date
+        let r_tpl = srv.call(http.TestReq.post("/apply-template").body_json(
+            "{\"reasoning\":{\"effort\":\"low\"},\"chat_template_kwargs\":{\"current_date\":\"2026-12-28\"},\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        ))
+        assert r_tpl.status == 200u16
+        let tpl_p = std.json.Cursor.new(r_tpl.body_text()?).field("prompt")?.as_str()?
+        assert tpl_p.contains("Current date: 2026-12-28.")
+        assert tpl_p.contains("Reasoning strength: 8.")
+        assert tpl_p.ends_with("<|start|>assistant")
+
+        // 6. Strict 400 validation for invalid current_date, >4 stop strings, bad logprobs, and logit_bias
+        assert srv.call(http.TestReq.post("/apply-template").body_json(
+            "{\"chat_template_kwargs\":{\"current_date\":\"not-a-date\"},\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        )).status == 400u16
+        assert srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        )).status == 400u16
+        assert srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"top_logprobs\":3,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        )).status == 400u16
+        assert srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"logprobs\":true,\"top_logprobs\":25,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        )).status == 400u16
+        assert srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"logit_bias\":{\"42\":-100},\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        )).status == 400u16
+
+        // 7. End-to-end Muse Glimmer streaming tool call over HTTP/SSE
+        let r_glim_tc = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"use_xml_tool\"}]}"
+        ))
+        assert r_glim_tc.status == 200u16
+        let sg = reassemble_openai_sse(r_glim_tc.body_text()?)?
+        assert sg.saw_done
+        assert sg.finish_reason == "tool_calls"
+        assert sg.call_name == "read"
+        assert sg.reasoning == "Need to check status.txt"
+        assert std.json.Cursor.new(sg.call_args).field("path")?.as_str()? == "status.txt"
+    }
+}
+
+test "BasaltExchange handles Mistral 5 Nano streaming tool calls end-to-end" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.SimWithDialect("Mistral-5-Nano-Preview-MXFP4", "mistral5", "mistral5"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+        let r = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"use_xml_tool\"}]}"
+        ))
+        assert r.status == 200u16
+        let s = reassemble_openai_sse(r.body_text()?)?
+        assert s.saw_done
+        assert s.finish_reason == "tool_calls"
+        assert s.call_name == "read"
+        assert s.reasoning == "Checking file."
+        assert std.json.Cursor.new(s.call_args).field("path")?.as_str()? == "status.txt"
+    }
+}

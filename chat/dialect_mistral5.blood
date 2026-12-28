@@ -1,0 +1,516 @@
+namespace basalt_blood.chat
+
+priv const MIST_BOS: str = "<s>"
+priv const MIST_EOS: str = "</s>"
+priv const MIST_INST: str = "[INST]"
+priv const MIST_INST_END: str = "[/INST]"
+priv const MIST_SYS: str = "[SYSTEM_PROMPT]"
+priv const MIST_SYS_END: str = "[/SYSTEM_PROMPT]"
+priv const MIST_TOOLS: str = "[AVAILABLE_TOOLS]"
+priv const MIST_TOOLS_END: str = "[/AVAILABLE_TOOLS]"
+priv const MIST_RESULTS: str = "[TOOL_RESULTS]"
+priv const MIST_RESULTS_END: str = "[/TOOL_RESULTS]"
+priv const MIST_SETTINGS: str = "[MODEL_SETTINGS]"
+priv const MIST_SETTINGS_END: str = "[/MODEL_SETTINGS]"
+priv const MIST_THINK: str = "[THINK]"
+priv const MIST_THINK_END: str = "[/THINK]"
+priv const MIST_CALL: str = "[TOOL_CALLS]"
+priv const MIST_ARGS: str = "[ARGS]"
+
+/// Maps client reasoning effort to Mistral 5 Nano v15's `"low" | "high" | "max"`.
+pub fn mistral5_effort_level(enable_thinking: Option<bool>, reasoning_effort: str) -> str {
+    if enable_thinking is .Some(false) { return "low" }
+    let e = reasoning_effort.trim()
+    if e.is_empty() || e == "medium" || e == "high" { return "high" }
+    if e == "low" || e == "minimal" || e == "none" || e == "off" || e == "disabled" || e == "false" || e == "no_think" {
+        return "low"
+    }
+    if e == "max" || e == "xhigh" || e == "maximum" { return "max" }
+    "high"
+}
+
+priv fn push_mist_tools_json(mut out: std.bytes.Bytes, tools: [ToolDef]) {
+    out.push_byte('[')
+    for i in 0u64..tools.len() {
+        let t = tools[i]
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("{\"type\": \"function\", \"function\": {\"name\": ")
+        std.json.push_str(mut out, t.name)
+        out.push_str(", \"description\": ")
+        std.json.push_str(mut out, t.description)
+        out.push_str(", \"parameters\": ")
+        let p = if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }
+        out.push_str(format_json_py(p, PyJsonStyle {}))
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+priv fn trim_trailing_spaces(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == ' ' {
+        end -= 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+/// Renders Mistral 5 Nano v15 chat messages as anti-injection segments matching
+/// `Basalt-Ada/serve/models/mistral5.py`'s `Mistral5Template.render_spans`.
+pub fn format_mistral5_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let effort = mistral5_effort_level(opts.enable_thinking, opts.reasoning_effort)
+    let order = compute_reordered_indices(messages)
+    let last_user: i64 = -1i64
+    for oi in 0u64..order.len() {
+        if messages[order[oi]].role == "user" {
+            last_user = oi.to_i64()
+        }
+    }
+
+    push_seg(mut segs, MIST_BOS, true)
+    let head_done = false
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let m = messages[order[oi]]
+        let role = if m.role == "developer" { "system" } else { m.role.clone() }
+        let run_end: u64 = oi + 1u64
+        if role == "user" || role == "assistant" {
+            while run_end < order.len() && messages[order[run_end]].role == role {
+                run_end += 1u64
+            }
+        }
+        if role == "system" {
+            push_seg(mut segs, MIST_SYS, true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, MIST_SYS_END, true)
+        } else if role == "user" {
+            if !head_done {
+                if opts.tools.len() > 0u64 {
+                    push_seg(mut segs, MIST_TOOLS, true)
+                    let tb = std.bytes.Bytes.with_capacity(512u64)
+                    push_mist_tools_json(mut tb, opts.tools)
+                    push_seg(mut segs, tb.to_str() ?? "[]", false)
+                    push_seg(mut segs, MIST_TOOLS_END, true)
+                }
+                push_seg(mut segs, MIST_SETTINGS, true)
+                let sb = std.bytes.Bytes.with_capacity(128u64)
+                sb.push_byte('{')
+                if opts.response_format_type == "json_schema" && !opts.response_format_schema.is_empty() {
+                    sb.push_str("\"json_schema\": ")
+                    sb.push_str(format_json_py(opts.response_format_schema, PyJsonStyle {}))
+                    sb.push_str(", ")
+                } else if opts.response_format_type == "json_object" {
+                    sb.push_str("\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, ")
+                }
+                sb.push_str("\"reasoning_effort\": ")
+                std.json.push_str(mut sb, effort)
+                sb.push_byte('}')
+                push_seg(mut segs, sb.to_str() ?? "{}", false)
+                push_seg(mut segs, MIST_SETTINGS_END, true)
+                head_done = true
+            }
+            push_seg(mut segs, MIST_INST, true)
+            let joined = std.bytes.Bytes.with_capacity(128u64)
+            let wrote_u = false
+            for k in oi..run_end {
+                let u = messages[order[k]]
+                if !u.content.is_empty() {
+                    if wrote_u { joined.push_str("\n\n") }
+                    joined.push_str(u.content)
+                    wrote_u = true
+                }
+            }
+            push_seg(mut segs, joined.to_str() ?? "", false)
+            push_seg(mut segs, MIST_INST_END, true)
+        } else if role == "assistant" {
+            // Collect consecutive assistant text/reasoning runs separated by "\n\n"
+            let pending_txt = std.bytes.Bytes.with_capacity(128u64)
+            let wrote_txt = false
+            for k in oi..run_end {
+                let a = messages[order[k]]
+                let keep_rc = !a.reasoning.is_empty() && (opts.preserve_reasoning || k.to_i64() > last_user)
+                if keep_rc {
+                    if pending_txt.len() > 0u64 {
+                        push_seg(mut segs, pending_txt.to_str() ?? "", false)
+                        pending_txt.clear()
+                        wrote_txt = false
+                    }
+                    push_seg(mut segs, MIST_THINK, true)
+                    push_seg(mut segs, a.reasoning, false)
+                    push_seg(mut segs, MIST_THINK_END, true)
+                }
+                if !a.content.is_empty() {
+                    if wrote_txt { pending_txt.push_str("\n\n") }
+                    pending_txt.push_str(a.content)
+                    wrote_txt = true
+                }
+            }
+            if pending_txt.len() > 0u64 {
+                let trimmed = trim_trailing_spaces(pending_txt.to_str() ?? "")
+                push_seg(mut segs, trimmed, false)
+            }
+            for k in oi..run_end {
+                for tc in messages[order[k]].tool_calls {
+                    push_seg(mut segs, MIST_CALL, true)
+                    push_seg(mut segs, tc.name, false)
+                    push_seg(mut segs, MIST_ARGS, true)
+                    let raw_a = if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json }
+                    push_seg(mut segs, format_json_py(raw_a, PyJsonStyle {}), false)
+                }
+            }
+            push_seg(mut segs, MIST_EOS, true)
+        } else if role == "tool" {
+            push_seg(mut segs, MIST_RESULTS, true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, MIST_RESULTS_END, true)
+        }
+        oi = run_end
+    }
+
+    if !opts.forced_opening.is_empty() {
+        push_forced_opening_segs(opts.forced_opening, mut segs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mistral 5 Nano Streaming Output Parser (`Mistral5Parser` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum MistState {
+    Reasoning
+    Content
+    Call
+}
+
+pub struct Mistral5StreamParser {
+    state: MistState
+    buf: std.bytes.Bytes
+    args_buf: std.bytes.Bytes
+    scratch: std.bytes.Bytes
+    by_id: bool
+    name_done: bool
+    call_name: str
+    in_str: bool
+    esc: bool
+    lead: bool
+}
+
+pub fn Mistral5StreamParser.new(by_id: bool) -> Mistral5StreamParser {
+    Mistral5StreamParser {
+        state: .Content,
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        args_buf: std.bytes.Bytes.with_capacity(512u64),
+        scratch: std.bytes.Bytes.with_capacity(256u64),
+        by_id,
+        name_done: false,
+        call_name: "",
+        in_str: false,
+        esc: false,
+        lead: true,
+    }
+}
+
+pub fn Mistral5StreamParser.seed_forced_opening(mut p: Mistral5StreamParser, opening: str) {
+    if !opening.starts_with(MIST_CALL) { return }
+    let ob: [u8] = opening
+    let rest = ob[MIST_CALL.len()..ob.len()]
+    p.state = .Call
+    p.buf.clear()
+    p.args_buf.clear()
+    p.name_done = false
+    p.call_name = ""
+    p.in_str = false
+    p.esc = false
+    if p.by_id {
+        let apos = std.bytes.find(rest, 0u64, rest.len(), b"[ARGS]")
+        if apos < rest.len() {
+            p.call_name = std.text.from_utf8_lossy(trim_ws_slice(rest[0u64..apos]))
+            p.name_done = true
+            if apos + 6u64 < rest.len() {
+                p.buf.push_bytes(rest[(apos + 6u64)..rest.len()])
+            }
+            return
+        }
+    }
+    p.buf.push_bytes(rest)
+}
+
+priv fn mist_unmark_into(mut dst: std.bytes.Bytes, src: [u8], by_id: bool) {
+    if !by_id {
+        dst.push_bytes(src)
+        return
+    }
+    let m_call = basalt_blood.engine.CTRL_MARK_MIST_CALL
+    let m_args = basalt_blood.engine.CTRL_MARK_MIST_ARGS
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        if i + 3u64 < n && src[i] == m_call[0u64] && src[i + 1u64] == m_call[1u64] && src[i + 2u64] == m_call[2u64] {
+            if src[i + 3u64] == m_call[3u64] {
+                dst.push_bytes(b"[TOOL_CALLS]")
+                i += 4u64
+                continue
+            }
+            if src[i + 3u64] == m_args[3u64] {
+                dst.push_bytes(b"[ARGS]")
+                i += 4u64
+                continue
+            }
+        }
+        dst.push_byte(src[i])
+        i += 1u64
+    }
+}
+
+priv fn mist_has_embedded_call(marked: [u8], call_tag: [u8], args_tag: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < marked.len() {
+        let cp = std.bytes.find(marked, i, marked.len(), call_tag)
+        if cp >= marked.len() { return false }
+        let p = skip_ws(marked, cp + call_tag.len())
+        let n0 = p
+        while p < marked.len() && (is_ascii_word(marked[p]) || marked[p] == '.' || marked[p] == '-') {
+            p += 1u64
+        }
+        if p > n0 {
+            let p2 = skip_ws(marked, p)
+            if slice_starts_with(marked, p2, args_tag) {
+                return true
+            }
+        }
+        i = cp + call_tag.len()
+    }
+    false
+}
+
+priv fn mist_emit_text(mut p: Mistral5StreamParser, kind: ChannelKind, sl: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if sl.len() == 0u64 { return }
+    let start: u64 = 0u64
+    if (kind is .Content) && p.lead {
+        while start < sl.len() && sl[start] == '\n' { start += 1u64 }
+        if start >= sl.len() { return }
+        p.lead = false
+    }
+    let slice = sl[start..sl.len()]
+    if !p.by_id {
+        emit(kind, slice)
+        return
+    }
+    p.scratch.clear()
+    mist_unmark_into(mut p.scratch, slice, true)
+    if p.scratch.len() > 0u64 {
+        emit(kind, p.scratch.view_of())
+    }
+}
+
+priv fn mist_is_valid_finite_object(trimmed: [u8]) -> bool {
+    if trimmed.len() == 0u64 || trimmed[0u64] != '{' { return false }
+    if !is_valid_complete_json(trimmed) { return false }
+    try {
+        std.json.Cursor.new(trimmed).kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn mist_end_call(mut p: Mistral5StreamParser, cut: bool, emit: (ChannelKind, [u8]) -> ()) {
+    let call_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_MIST_CALL } else { b"[TOOL_CALLS]" }
+    let args_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_MIST_ARGS } else { b"[ARGS]" }
+    let marked = trim_ws_slice(p.args_buf.view_of())
+    p.scratch.clear()
+    mist_unmark_into(mut p.scratch, marked, p.by_id)
+    let raw = p.scratch.view_of()
+    let embedded = mist_has_embedded_call(marked, call_tag, args_tag)
+    if !embedded && mist_is_valid_finite_object(raw) {
+        let env = std.bytes.Bytes.with_capacity(p.call_name.len() + raw.len() + 32u64)
+        env.push_str("{\"name\":")
+        std.json.push_str(mut env, p.call_name)
+        env.push_str(",\"arguments\":")
+        env.push_bytes(raw)
+        env.push_byte('}')
+        emit(.ToolCallJson, env.view_of())
+    } else if !cut {
+        let fb = std.bytes.Bytes.with_capacity(p.call_name.len() + raw.len() + 24u64)
+        fb.push_str(MIST_CALL)
+        fb.push_str(p.call_name)
+        fb.push_str(MIST_ARGS)
+        fb.push_bytes(raw)
+        mist_emit_text(mut p, .Content, fb.view_of(), emit)
+    }
+    p.args_buf.clear()
+    p.call_name = ""
+    p.name_done = false
+    p.in_str = false
+    p.esc = false
+}
+
+priv fn mist_find_next_call(mut p: Mistral5StreamParser, buf: [u8], call_tag: [u8]) -> Option<u64> {
+    let in_str = p.in_str
+    let esc = p.esc
+    let i: u64 = 0u64
+    let n = buf.len()
+    while i < n {
+        let c = buf[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if c == '"' {
+            in_str = true
+        } else if c == call_tag[0u64] && slice_starts_with(buf, i, call_tag) {
+            p.in_str = false
+            p.esc = false
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    p.in_str = in_str
+    p.esc = esc
+    .None
+}
+
+priv fn mist_hold_max(buf: [u8], call_tag: [u8], args_tag: [u8]) -> u64 {
+    let h = partial_suffix_len(buf, b"[THINK]")
+    h = max_u64(h, partial_suffix_len(buf, b"[/THINK]"))
+    h = max_u64(h, partial_suffix_len(buf, call_tag))
+    h = max_u64(h, partial_suffix_len(buf, args_tag))
+    h = max_u64(h, partial_suffix_len(buf, b"</s>"))
+    h
+}
+
+priv fn mist_step(mut p: Mistral5StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+    let call_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_MIST_CALL } else { b"[TOOL_CALLS]" }
+    let args_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_MIST_ARGS } else { b"[ARGS]" }
+    let buf = p.buf.view_of()
+    if buf.len() == 0u64 { return false }
+    match p.state {
+        .Reasoning => {
+            let end = std.bytes.find(buf, 0u64, buf.len(), b"[/THINK]")
+            if end < buf.len() {
+                mist_emit_text(mut p, .Reasoning, buf[0u64..end], emit)
+                p.buf.consume(end + 8u64)
+                p.state = .Content
+                return true
+            }
+            let hold = mist_hold_max(buf, call_tag, args_tag)
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                mist_emit_text(mut p, .Reasoning, buf[0u64..safe], emit)
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Content => {
+            let tp = std.bytes.find(buf, 0u64, buf.len(), b"[THINK]")
+            let cp = std.bytes.find(buf, 0u64, buf.len(), call_tag)
+            if tp < buf.len() && tp < cp {
+                mist_emit_text(mut p, .Content, buf[0u64..tp], emit)
+                p.buf.consume(tp + 7u64)
+                p.state = .Reasoning
+                return true
+            }
+            if cp < buf.len() {
+                let head_end = cp
+                if p.lead {
+                    while head_end > 0u64 && buf[head_end - 1u64] == '\n' { head_end -= 1u64 }
+                }
+                mist_emit_text(mut p, .Content, buf[0u64..head_end], emit)
+                p.buf.consume(cp + call_tag.len())
+                p.state = .Call
+                p.name_done = false
+                p.args_buf.clear()
+                p.in_str = false
+                p.esc = false
+                return true
+            }
+            let hold = mist_hold_max(buf, call_tag, args_tag)
+            if buf.len() > hold {
+                let safe = buf.len() - hold
+                mist_emit_text(mut p, .Content, buf[0u64..safe], emit)
+                p.buf.consume(safe)
+            }
+            false
+        }
+        .Call => {
+            if !p.name_done {
+                let at = std.bytes.find(buf, 0u64, buf.len(), args_tag)
+                if at >= buf.len() { return false }
+                let raw_name = trim_ws_slice(buf[0u64..at])
+                p.scratch.clear()
+                mist_unmark_into(mut p.scratch, raw_name, p.by_id)
+                p.call_name = std.text.from_utf8_lossy(p.scratch.view_of())
+                p.name_done = true
+                p.buf.consume(at + args_tag.len())
+                return true
+            }
+            // Save string/escape state before scanning so held suffix bytes are never double-scanned.
+            let prev_in_str = p.in_str
+            let prev_esc = p.esc
+            let nxt = mist_find_next_call(mut p, buf, call_tag)
+            match nxt {
+                .Some(pos) => {
+                    if pos > 0u64 {
+                        p.args_buf.push_bytes(buf[0u64..pos])
+                    }
+                    p.buf.consume(pos + call_tag.len())
+                    mist_end_call(mut p, false, emit)
+                    true
+                }
+                .None => {
+                    let hold = max_u64(partial_suffix_len(buf, call_tag), partial_suffix_len(buf, b"</s>"))
+                    let safe = if buf.len() > hold { buf.len() - hold } else { 0u64 }
+                    if safe > 0u64 {
+                        p.in_str = prev_in_str
+                        p.esc = prev_esc
+                        let _ = mist_find_next_call(mut p, buf[0u64..safe], call_tag)
+                        p.args_buf.push_bytes(buf[0u64..safe])
+                        p.buf.consume(safe)
+                    } else {
+                        p.in_str = prev_in_str
+                        p.esc = prev_esc
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub fn Mistral5StreamParser.feed(mut p: Mistral5StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+    if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
+    while mist_step(mut p, emit) {}
+}
+
+pub fn Mistral5StreamParser.finish_capped(mut p: Mistral5StreamParser, capped: bool, emit: (ChannelKind, [u8]) -> ()) {
+    while mist_step(mut p, emit) {}
+    if p.state is .Call {
+        if p.name_done {
+            if p.buf.len() > 0u64 {
+                p.args_buf.push_bytes(p.buf.view_of())
+            }
+            mist_end_call(mut p, capped, emit)
+        } else if !capped && p.buf.len() > 0u64 {
+            let fb = std.bytes.Bytes.with_capacity(p.buf.len() + 16u64)
+            fb.push_str(MIST_CALL)
+            fb.push_bytes(p.buf.view_of())
+            mist_emit_text(mut p, .Content, fb.view_of(), emit)
+        }
+        p.buf.clear()
+        p.state = .Content
+    } else if p.buf.len() > 0u64 {
+        let kind: ChannelKind = if p.state is .Reasoning { .Reasoning } else { .Content }
+        mist_emit_text(mut p, kind, p.buf.view_of(), emit)
+        p.buf.clear()
+    }
+}
+
+pub fn Mistral5StreamParser.finish(mut p: Mistral5StreamParser, emit: (ChannelKind, [u8]) -> ()) {
+    p.finish_capped(false, emit)
+}
