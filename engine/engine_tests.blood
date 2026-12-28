@@ -1,0 +1,64 @@
+namespace basalt_blood.engine
+
+test "Engine.Sim generates thinking and answer tokens and supports cancel" {
+    provide { Engine.Sim("qwen4-sim") } {
+        let meta = Engine.info()
+        assert meta.loaded && meta.model_id == "qwen4-sim"
+
+        let req = GenRequest {
+            prompt: "hi",
+            sampling: SamplingParams {},
+            grammar: .None,
+            stop: [],
+            enable_thinking: true,
+        }
+        let h = Engine.start(req)?
+        defer Engine.release(h)
+
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        let count: u32 = 0u32
+        loop {
+            match Engine.next_step(h) {
+                .Token { text, .. } => {
+                    out.push_str(text)
+                    count += 1u32
+                }
+                .Done { finish_reason, completion_tokens, .. } => {
+                    assert finish_reason == "stop"
+                    assert completion_tokens == count
+                    break
+                }
+                .Failed { .. } => { assert false; break }
+            }
+        }
+        assert out.to_str()? == "Let me check.</think>\nHello from Basalt-Blood!"
+    }
+}
+
+test "pkg/grammar compiles JSON Schema and produces valid token bitmask" {
+    provide { BgGrammarSys } {
+        assert BgGrammarSys.abi_version() == 1u32
+        let vocab_tokens: Vec<str> = [
+            "{", "}", "\"ok\"", ":", "true", "false", "123", "bad_raw_text", "<eos>",
+        ]
+        let stops: Vec<u32> = [8u32]
+        let vh = build_grammar_vocab(vocab_tokens, stops)
+        assert vh != 0u64
+        defer free_grammar_vocab(vh)
+
+        let schema = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}"
+        let .Some(gs) = GrammarSession.compile(vh, .JsonSchema { schema_json: schema }) else {
+            assert false
+            return
+        }
+        defer gs.close()
+        assert gs.mask_words >= 1u32
+
+        let mask: Vec<u32> = Vec.filled<u32>(gs.mask_words.to_u64(), 0u32)
+        assert gs.fill_bitmask(mut mask.view_of_mut())
+        // Token 0 ("{") MUST be allowed at root, while token 7 ("bad_raw_text") MUST be masked out!
+        assert (mask[0u64] & 1u32) != 0u32
+        assert (mask[0u64] & (1u32 << 7u32)) == 0u32
+        assert gs.accept_token(0i32)
+    }
+}

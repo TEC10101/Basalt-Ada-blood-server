@@ -1,0 +1,583 @@
+namespace basalt_blood.chat
+
+@derive(Copy, Eq, Show)
+pub enum ChatFormat {
+    Qwen4
+    ChatMl
+    Llama3
+    Mistral
+    DeepSeek
+    Gemma
+}
+
+pub struct HistoryToolCall {
+    pub id: str = ""
+    pub name: str
+    pub arguments_json: str = "{}"
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+    pub name: str = ""
+    pub tool_call_id: str = ""
+    pub reasoning: str = ""
+    pub tool_calls: Vec<HistoryToolCall> = []
+}
+
+pub struct ToolDef {
+    pub name: str
+    pub description: str = ""
+    pub parameters_json: str = "{}"
+}
+
+pub enum ToolChoice {
+    Auto
+    None
+    Required
+    Named { name: str }
+}
+
+pub struct TemplateOptions {
+    pub format: ChatFormat = .Qwen4
+    pub enable_thinking: Option<bool> = .None
+    pub reasoning_effort: str = ""
+    pub add_generation_prompt: bool = true
+    pub tools: Vec<ToolDef> = []
+    pub forced_opening: str = ""
+}
+
+/// Maps `.basalt` `arch` + `chat_format` metadata to a native `ChatFormat`.
+/// Checks `arch` for `qwen4` first because Qwen4 packs report `arch="qwen4exp"` with `chat_format="qwen"`.
+pub fn detect_model_chat_format(arch: str, chat_format: str) -> ChatFormat {
+    if arch.contains("qwen4") || chat_format.contains("qwen4") { return .Qwen4 }
+    if !chat_format.is_empty() {
+        return detect_chat_format(chat_format)
+    }
+    detect_chat_format(arch)
+}
+
+/// Maps a single format/arch hint string to a native `ChatFormat`.
+pub fn detect_chat_format(hint: str) -> ChatFormat {
+    if hint.contains("qwen4") { return .Qwen4 }
+    if hint.contains("qwen") || hint.contains("chatml") { return .ChatMl }
+    if hint.contains("deepseek") || hint.contains("ds") { return .DeepSeek }
+    if hint.contains("gemma") { return .Gemma }
+    if hint.contains("mistral") || hint.contains("nemo") { return .Mistral }
+    if hint.contains("llama") { return .Llama3 }
+    .ChatMl
+}
+
+/// Resolves effective Qwen4 thinking mode (`"off" | "low" | "high" | "xhigh"`).
+/// Maps OpenAI client levels: `none`/`off`/`minimal` -> `"off"`, `low` -> `"low"`,
+/// `medium`/`high` -> `"high"`, `max`/`xhigh` -> `"xhigh"`.
+pub fn qwen4_effective_effort(enable_thinking: Option<bool>, effort: str) -> str {
+    let norm: str = if effort == "none" || effort == "off" || effort == "disabled" || effort == "false" || effort == "no_think" {
+        "off"
+    } else if effort == "low" {
+        "low"
+    } else if effort == "medium" || effort == "high" {
+        "high"
+    } else if effort == "xhigh" || effort == "max" || effort == "maximum" {
+        "xhigh"
+    } else if effort == "minimal" {
+        "off"
+    } else {
+        ""
+    }
+    match enable_thinking {
+        .Some(false) => "off"
+        .Some(true) => if !norm.is_empty() && norm != "off" { norm } else { "high" }
+        .None => if !norm.is_empty() { norm } else { "high" }
+    }
+}
+
+/// Builds the forced tool-call opening string for Qwen4 / Qwen3.5 (`<tool_call>\n` or `<tool_call>\n<function=NAME>\n`).
+pub fn forced_tool_opening(choice: ToolChoice, tools: [ToolDef]) -> str {
+    match choice {
+        .Auto | .None => ""
+        .Required => {
+            if tools.len() == 1u64 {
+                "<tool_call>\n<function=${tools[0u64].name}>\n"
+            } else {
+                "<tool_call>\n"
+            }
+        }
+        .Named { name } => "<tool_call>\n<function=$name>\n"
+    }
+}
+
+priv fn push_seg(mut segs: Vec<basalt_blood.engine.PromptSegment>, text: str, allow_special: bool) {
+    if text.is_empty() { return }
+    segs.push(basalt_blood.engine.PromptSegment { text: text.clone(), allow_special })
+}
+
+priv fn push_qwen4_tools_block_segs(tools: [ToolDef], mut segs: Vec<basalt_blood.engine.PromptSegment>) {
+    if tools.len() == 0u64 { return }
+    push_seg(
+        mut segs,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        true,
+    )
+    for t in tools {
+        let tb = std.bytes.Bytes.with_capacity(256u64)
+        tb.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str(mut tb, t.name)
+        tb.push_str(",\"description\":")
+        std.json.push_str(mut tb, t.description)
+        tb.push_str(",\"parameters\":")
+        if t.parameters_json.is_empty() {
+            tb.push_str("{}")
+        } else {
+            tb.push_str(t.parameters_json)
+        }
+        tb.push_str("}}")
+        push_seg(mut segs, tb.to_str() ?? "{}", false)
+        push_seg(mut segs, "\n", true)
+    }
+    push_seg(mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", true)
+    push_seg(mut segs, "<tool_call>\n", true)
+    push_seg(
+        mut segs,
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        false,
+    )
+    push_seg(mut segs, "</tool_call>", true)
+}
+
+/// Renders one historical assistant tool call in Qwen4's native XML format:
+/// `<tool_call>\n` (special) + `<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n` (data) + `</tool_call>` (special).
+/// String argument values are emitted raw; non-string JSON values are emitted as compact JSON.
+priv fn push_qwen4_history_tool_call(tc: HistoryToolCall, mut segs: Vec<basalt_blood.engine.PromptSegment>) {
+    let body = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+    body.push_str("<function=")
+    body.push_str(tc.name)
+    body.push_str(">\n")
+
+    let parsed_ok = try {
+        let cur = std.json.Cursor.new(tc.arguments_json)
+        if cur.kind()? is .Object {
+            let oc = cur
+            loop {
+                let .Some(f) = oc.next_field()? else { break }
+                let k = f.key_str()?
+                let vc = f.value
+                body.push_str("<parameter=")
+                body.push_str(k)
+                body.push_str(">\n")
+                match vc.kind()? {
+                    .Str => {
+                        body.push_str(vc.as_str()?)
+                    }
+                    _ => {
+                        let raw = vc.raw()?
+                        body.push_bytes(raw)
+                    }
+                }
+                body.push_str("\n</parameter>\n")
+            }
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = parsed_ok
+    body.push_str("</function>\n")
+
+    push_seg(mut segs, "<tool_call>\n", true)
+    push_seg(mut segs, body.to_str() ?? "", false)
+    push_seg(mut segs, "</tool_call>", true)
+}
+
+/// Computes the display order of indices `[0..messages.len())`, reordering any run of consecutive
+/// `tool` messages to match the preceding `assistant.tool_calls` order by `tool_call_id` (matching
+/// `Qwen4ChatEncoder._reorder_tool_results`). Unmatched runs stay in original order.
+priv fn compute_reordered_indices(messages: [ChatMessage]) -> Vec<u64> {
+    let n: u64 = messages.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let last_asst_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let role = messages[i].role
+        if role == "assistant" {
+            last_asst_idx = .Some(i)
+            order.push(i)
+            i += 1u64
+            continue
+        }
+        if role != "tool" {
+            order.push(i)
+            i += 1u64
+            continue
+        }
+        let run_start: u64 = i
+        while i < n && messages[i].role == "tool" {
+            i += 1u64
+        }
+        let run_len: u64 = i - run_start
+        if run_len <= 1u64 || last_asst_idx is .None {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        let .Some(ai) = last_asst_idx else {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        let calls = messages[ai].tool_calls.view_of()
+        if calls.len() == 0u64 {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        // Match each tool message in the run to its 0-based position in `calls`
+        let pos_of: Vec<u64> = Vec.with_capacity<u64>(run_len)
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(run_len)
+        let all_matched: bool = for k in run_start..i {
+            let tid = messages[k].tool_call_id
+            let found_pos: Option<u64> = if !tid.is_empty() {
+                for ci in 0u64..calls.len() {
+                    if calls[ci].id == tid {
+                        break .Some(ci)
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match found_pos {
+                .Some(cp) => {
+                    pos_of.push(cp)
+                    idxs.push(k)
+                }
+                .None => break false
+            }
+        } else {
+            true
+        }
+        if !all_matched {
+            for k in run_start..i { order.push(k) }
+        } else {
+            // Stable insertion sort by `pos_of`
+            for a in 1u64..run_len {
+                let key_p = pos_of[a]
+                let key_i = idxs[a]
+                let b: u64 = a
+                while b > 0u64 && pos_of[b - 1u64] > key_p {
+                    pos_of[b] = pos_of[b - 1u64]
+                    idxs[b] = idxs[b - 1u64]
+                    b -= 1u64
+                }
+                pos_of[b] = key_p
+                idxs[b] = key_i
+            }
+            for a in 0u64..run_len {
+                order.push(idxs[a])
+            }
+        }
+    }
+    order
+}
+
+/// Official `Qwen4ChatEncoder` segment layout (`serve/models/qwen4_encoding.py`):
+/// - System turn 0: `Reasoning effort is set to {effort}.` + optional `\n\n# Tools ...` (XML `<function=...><parameter=...>`)
+/// - Subsequent `system`/`developer`, `user`, `assistant`, `tool` turns (`<|im_start|>tool\n{content}\n<|im_end|>\n`)
+/// - Historical assistant turns always hold one tight `<think>{reasoning}</think>`, trimmed content, and XML `<tool_call>` blocks
+/// - Generation prompt ends with `<|im_start|>assistant\n<think>` (thinking on) or `<|im_start|>assistant\n<think></think>` (off)
+/// - When `forced_opening` is set and thinking is off, appends `<tool_call>\n` (special) + optional `<function=NAME>\n` (data).
+priv fn format_qwen4_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let effort = qwen4_effective_effort(opts.enable_thinking, opts.reasoning_effort)
+
+    // System turn 0: reasoning effort instruction + optional # Tools block
+    push_seg(mut segs, "<|im_start|>system\n", true)
+    push_seg(mut segs, "Reasoning effort is set to $effort.", false)
+    if opts.tools.len() > 0u64 {
+        push_seg(mut segs, "\n\n", true)
+        push_qwen4_tools_block_segs(opts.tools, mut segs)
+    }
+    push_seg(mut segs, "<|im_end|>\n", true)
+
+    let order = compute_reordered_indices(messages)
+    for oi in 0u64..order.len() {
+        let m = messages[order[oi]]
+        let role: str = if m.role == "developer" { "system" } else { m.role.clone() }
+        if role == "system" {
+            push_seg(mut segs, "<|im_start|>system\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else if role == "user" {
+            push_seg(mut segs, "<|im_start|>user\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else if role == "tool" {
+            push_seg(mut segs, "<|im_start|>tool\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "\n<|im_end|>\n", true)
+        } else if role == "assistant" {
+            push_seg(mut segs, "<|im_start|>assistant\n", true)
+            push_seg(mut segs, "<think>", true)
+            let r_trimmed = m.reasoning.trim()
+            if !r_trimmed.is_empty() {
+                push_seg(mut segs, r_trimmed, false)
+            }
+            push_seg(mut segs, "</think>", true)
+            let c_trimmed = m.content.trim()
+            if !c_trimmed.is_empty() {
+                push_seg(mut segs, c_trimmed, false)
+            }
+            for tc in m.tool_calls {
+                push_qwen4_history_tool_call(tc, mut segs)
+            }
+            push_seg(mut segs, "<|im_end|>", true)
+            push_seg(mut segs, "\n", true)
+        } else {
+            push_seg(mut segs, "<|im_start|>$role\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        }
+    }
+
+    if opts.add_generation_prompt {
+        push_seg(mut segs, "<|im_start|>assistant\n", true)
+        push_seg(mut segs, "<think>", true)
+        if effort == "off" {
+            push_seg(mut segs, "</think>", true)
+            if !opts.forced_opening.is_empty() {
+                push_forced_opening_segs(opts.forced_opening, mut segs)
+            }
+        }
+    }
+}
+
+/// Splits a forced opening (`<tool_call>\n` or `<tool_call>\n<function=NAME>\n`) into
+/// protocol-special `<tool_call>\n` + data `<function=NAME>\n` segments.
+pub fn push_forced_opening_segs(opening: str, mut segs: Vec<basalt_blood.engine.PromptSegment>) {
+    if opening.starts_with("<tool_call>\n") {
+        push_seg(mut segs, "<tool_call>\n", true)
+        if opening.len() > 12u64 {
+            let ob: [u8] = opening
+            let rest = std.text.from_utf8_lossy(ob[12u64..ob.len()])
+            push_seg(mut segs, rest, false)
+        }
+    } else if !opening.is_empty() {
+        push_seg(mut segs, opening, true)
+    }
+}
+
+priv fn push_legacy_tools_block(tools: [ToolDef], mut out: std.bytes.Bytes) {
+    if tools.len() == 0u64 { return }
+    out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    for t in tools {
+        out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str(mut out, t.name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, t.description)
+        out.push_str(",\"parameters\":")
+        if t.parameters_json.is_empty() {
+            out.push_str("{}")
+        } else {
+            out.push_str(t.parameters_json)
+        }
+        out.push_str("}}\n")
+    }
+    out.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>")
+}
+
+priv fn format_chatml(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    let effort = match opts.enable_thinking {
+        .Some(false) => "off"
+        _ => if opts.reasoning_effort == "off" || opts.reasoning_effort == "none" { "off" } else { "high" }
+    }
+    let has_system = messages.len() > 0u64 && (messages[0u64].role == "system" || messages[0u64].role == "developer")
+    let start_idx: u64 = if has_system { 1u64 } else { 0u64 }
+
+    if has_system || opts.tools.len() > 0u64 {
+        out.push_str("<|im_start|>system\n")
+        if has_system {
+            out.push_str(messages[0u64].content)
+        }
+        push_legacy_tools_block(opts.tools, mut out)
+        out.push_str("<|im_end|>\n")
+    }
+
+    for i in start_idx..messages.len() {
+        let m = messages[i]
+        if m.role == "tool" {
+            out.push_str("<|im_start|>user\n<tool_response>\n")
+            out.push_str(m.content)
+            out.push_str("\n</tool_response><|im_end|>\n")
+        } else if m.role == "assistant" {
+            out.push_str("<|im_start|>assistant\n")
+            if !m.reasoning.is_empty() {
+                out.push_str("<think>\n")
+                out.push_str(m.reasoning)
+                out.push_str("\n</think>\n")
+            }
+            out.push_str(m.content)
+            for tc in m.tool_calls {
+                out.push_str("\n<tool_call>\n{\"name\":")
+                std.json.push_str(mut out, tc.name)
+                out.push_str(",\"arguments\":")
+                out.push_str(if tc.arguments_json.is_empty() { "{}" } else { tc.arguments_json })
+                out.push_str("}\n</tool_call>")
+            }
+            out.push_str("<|im_end|>\n")
+        } else {
+            let role = if m.role == "developer" { "system" } else { m.role.clone() }
+            out.push_str("<|im_start|>")
+            out.push_str(role)
+            out.push_byte('\n')
+            out.push_str(m.content)
+            out.push_str("<|im_end|>\n")
+        }
+    }
+
+    if opts.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n")
+        if effort == "off" {
+            out.push_str("<think>\n\n</think>\n")
+            if !opts.forced_opening.is_empty() {
+                out.push_str(opts.forced_opening)
+            }
+        } else {
+            out.push_str("<think>\n")
+        }
+    }
+}
+
+priv fn format_llama3(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    out.push_str("<|begin_of_text|>")
+    for m in messages {
+        out.push_str("<|start_header_id|>")
+        out.push_str(m.role)
+        out.push_str("<|end_header_id|>\n\n")
+        out.push_str(m.content)
+        if m.role == "system" && opts.tools.len() > 0u64 {
+            push_legacy_tools_block(opts.tools, mut out)
+        }
+        out.push_str("<|eot_id|>")
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    }
+}
+
+priv fn format_mistral(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    out.push_str("<s>")
+    let sys_text: str = ""
+    for m in messages {
+        if m.role == "system" {
+            if !sys_text.is_empty() { sys_text.push("\n\n") }
+            sys_text.push(m.content)
+        } else if m.role == "user" {
+            out.push_str("[INST] ")
+            if !sys_text.is_empty() {
+                out.push_str(sys_text)
+                out.push_str("\n\n")
+                sys_text = ""
+            }
+            out.push_str(m.content)
+            out.push_str(" [/INST]")
+        } else if m.role == "assistant" {
+            out.push_byte(' ')
+            out.push_str(m.content)
+            out.push_str("</s>")
+        } else if m.role == "tool" {
+            out.push_str("[TOOL_RESULTS] ")
+            out.push_str(m.content)
+            out.push_str(" [/TOOL_RESULTS]")
+        }
+    }
+    if opts.tools.len() > 0u64 && !opts.add_generation_prompt {
+        push_legacy_tools_block(opts.tools, mut out)
+    }
+}
+
+priv fn format_deepseek(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    out.push_str("<｜begin▁of▁sentence｜>")
+    for m in messages {
+        if m.role == "system" {
+            out.push_str(m.content)
+            push_legacy_tools_block(opts.tools, mut out)
+        } else if m.role == "user" {
+            out.push_str("<｜User｜>")
+            out.push_str(m.content)
+        } else if m.role == "assistant" {
+            out.push_str("<｜Assistant｜>")
+            out.push_str(m.content)
+            out.push_str("<｜end▁of▁sentence｜>")
+        } else if m.role == "tool" {
+            out.push_str("<｜User｜>")
+            out.push_str(m.content)
+        }
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<｜Assistant｜>")
+        if opts.enable_thinking is .Some(false) {
+            out.push_str("<think>\n</think>")
+        } else {
+            out.push_str("<think>\n")
+        }
+    }
+}
+
+priv fn format_gemma(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    out.push_str("<bos>")
+    for m in messages {
+        let role = if m.role == "assistant" { "model" } else { "user" }
+        out.push_str("<start_of_turn>")
+        out.push_str(role)
+        out.push_byte('\n')
+        out.push_str(m.content)
+        out.push_str("<end_of_turn>\n")
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<start_of_turn>model\n")
+    }
+}
+
+/// Renders chat messages as tokenization segments (`allow_special` per segment) AND writes the
+/// flat prompt string into `out`. Qwen4 uses anti-injection segment boundaries matching `Qwen4ChatEncoder`.
+pub fn format_chat_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut out: std.bytes.Bytes,
+) -> Vec<basalt_blood.engine.PromptSegment> {
+    match opts.format {
+        .Qwen4 => {
+            let segs: Vec<basalt_blood.engine.PromptSegment> = Vec.with_capacity<basalt_blood.engine.PromptSegment>(messages.len() * 4u64 + 16u64)
+            format_qwen4_segments(messages, opts, mut segs)
+            for s in segs {
+                out.push_str(s.text)
+            }
+            segs
+        }
+        _ => {
+            let start = out.len()
+            match opts.format {
+                .ChatMl => format_chatml(messages, opts, mut out)
+                .Llama3 => format_llama3(messages, opts, mut out)
+                .Mistral => format_mistral(messages, opts, mut out)
+                .DeepSeek => format_deepseek(messages, opts, mut out)
+                .Gemma => format_gemma(messages, opts, mut out)
+                .Qwen4 => ()
+            }
+            let flat = std.text.from_utf8_lossy(out.view_range(start, out.len()))
+            if flat.is_empty() {
+                []
+            } else {
+                [basalt_blood.engine.PromptSegment { text: flat, allow_special: true }]
+            }
+        }
+    }
+}
+
+/// Renders chat messages directly into a caller-supplied `std.bytes.Bytes` buffer.
+priv fn format_chat_prompt(messages: [ChatMessage], opts: TemplateOptions, mut out: std.bytes.Bytes) {
+    let _ = format_chat_segments(messages, opts, mut out)
+}

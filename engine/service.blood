@@ -1,0 +1,434 @@
+namespace basalt_blood.engine
+
+/// Private-Use Area 4-byte UTF-8 control-token sentinel marks (matching Basalt-Ada `serve/models/qwen4.py`).
+/// Emitted by `LiveEngine` when dedicated special tokens (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`)
+/// are generated, so literal ASCII tags inside prose or code edits are never mistaken for control markers.
+pub const CTRL_MARK_THINK_OPEN: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x81u8]   // U+F0E01 -> <think>
+pub const CTRL_MARK_THINK_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x82u8]  // U+F0E02 -> </think>
+pub const CTRL_MARK_CALL_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x87u8]   // U+F0E07 -> </tool_call>
+pub const CTRL_MARK_CALL_OPEN: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x88u8]    // U+F0E08 -> <tool_call>
+
+pub struct PromptSegment {
+    pub text: str
+    pub allow_special: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum EngineErrorKind {
+    NotLoaded
+    InvalidRequest
+    Busy
+    Cancelled
+    GrammarFailed
+    Internal
+}
+
+pub struct EngineError {
+    pub kind: EngineErrorKind
+    pub message: str
+}
+
+pub struct ModelInfo {
+    pub model_id: str
+    pub arch: str
+    pub chat_format: str
+    pub backend_name: str
+    pub n_layers: u64
+    pub n_embd: u64
+    pub n_vocab: u64
+    pub context_length: u64
+    pub loaded: bool
+    pub vram_used_mib: u64
+    pub vram_total_mib: u64
+    pub ram_used_mib: u64
+    pub quant: str = ""
+    pub kv_format: str = "int8"
+    pub n_expert: u64 = 0u64
+    pub n_expert_used: u64 = 0u64
+    pub expert_slots: u64 = 0u64
+    pub expert_total: u64 = 0u64
+    pub vram_used_bytes: u64 = 0u64
+    pub vram_total_bytes: u64 = 0u64
+    pub kv_mapped_bytes: u64 = 0u64
+    pub expert_vram_bytes: u64 = 0u64
+    pub ram_total_bytes: u64 = 0u64
+    pub ram_available_bytes: u64 = 0u64
+    pub max_window: u32 = 1u32
+    pub uses_control_marks: bool = false
+}
+
+@derive(Copy)
+pub struct SamplingParams {
+    pub temperature: f32 = 0.7f32
+    pub top_p: f32 = 0.95f32
+    pub top_k: i32 = 40i32
+    pub min_p: f32 = 0.05f32
+    pub repeat_penalty: f32 = 1.0f32
+    pub presence_penalty: f32 = 0.0f32
+    pub frequency_penalty: f32 = 0.0f32
+    pub seed: u64 = 0u64
+    pub max_tokens: u32 = 512u32
+}
+
+pub enum GrammarSpec {
+    None
+    JsonObject
+    JsonSchema { schema_json: str }
+    Regex { pattern: str }
+    Ebnf { grammar: str }
+}
+
+pub struct GenRequest {
+    pub prompt: str
+    pub prompt_segments: Vec<PromptSegment> = []
+    pub sampling: SamplingParams
+    pub grammar: GrammarSpec
+    pub stop: Vec<str>
+    pub enable_thinking: bool
+    pub forced_after_think: str = ""
+}
+
+pub enum StepEvent {
+    Token {
+        token_id: i32
+        text: str
+        token_count: u32 = 1u32
+        draft_len: u32 = 1u32
+        drafts_offered: u64 = 0u64
+        drafts_accepted: u64 = 0u64
+    }
+    Done {
+        finish_reason: str
+        prompt_tokens: u32
+        completion_tokens: u32
+        prompt_ms: f64
+        decode_ms: f64
+        reused_tokens: u32 = 0u32
+        expert_hits: i64 = 0i64
+        expert_lookups: i64 = 0i64
+        expert_offloaded: i64 = 0i64
+        expert_file_reads: i64 = 0i64
+        drafts_offered: u64 = 0u64
+        drafts_accepted: u64 = 0u64
+        draft_windows: u64 = 0u64
+    }
+    Failed { message: str }
+}
+
+@derive(Copy)
+pub struct TrimReport {
+    pub trimmed_mib: u64
+    pub rss_after_mib: u64
+}
+
+/// Core inference engine service contract.
+/// Swappable between `Engine.Sim` (deterministic in-memory tests/loopback) and `Engine.Live`
+/// (zero-IPC dynamic `basalt_capi.dll` bridge).
+pub service Engine {
+    fn info() -> ModelInfo
+    fn start(req: GenRequest) -> u64 fails { EngineError }
+    fn next_step(handle: u64) -> StepEvent
+    fn cancel(handle: u64)
+    fn release(handle: u64)
+    fn trim() -> TrimReport fails { EngineError }
+}
+
+/// In-process C-ABI bridge into linked first-party `pkg/grammar` (`@export("bg_*")` symbols).
+/// Because `pkg/grammar` marks its `bg_*` entry points `@export` (callable across package
+/// boundaries via C ABI), declaring `extern service BgGrammarSys` calls the exact compiled
+/// Blood `pkg/grammar` engine in-process with zero extra DLLs and zero copies.
+pub extern service BgGrammarSys {
+    fn abi_version() -> u32 = "bg_abi_version"
+    fn vocab_new(offsets: [u32], data: [u8], stop_ids: [u32], dialect: u32) -> u64 = "bg_vocab_new"
+    fn vocab_free(vocab_h: u64) = "bg_vocab_free"
+    fn vocab_mask_words(vocab_h: u64) -> u32 = "bg_vocab_mask_words"
+    fn compile_json_schema(vocab_h: u64, schema_json: [u8], flags: u32) -> u64 = "bg_compile_json_schema"
+    fn compile_regex(vocab_h: u64, pattern_utf8: [u8], flags: u32, mut out_err: [i32]) -> u64 = "bg_compile_regex"
+    fn compile_ebnf(vocab_h: u64, ebnf_utf8: [u8], root_rule_utf8: [u8]) -> u64 = "bg_compile_ebnf"
+    fn grammar_free(grammar_h: u64) = "bg_grammar_free"
+    fn matcher_new(grammar_h: u64) -> u64 = "bg_matcher_new"
+    fn matcher_free(matcher_h: u64) = "bg_matcher_free"
+    fn matcher_fill_bitmask(matcher_h: u64, mut out_bitmask: [u32]) -> i32 = "bg_matcher_fill_bitmask"
+    fn matcher_accept_token(matcher_h: u64, token_id: i32) -> i32 = "bg_matcher_accept_token"
+    fn matcher_verify_draft(matcher_h: u64, draft_tokens: [i32], mut out_bitmask: [u32], mut out_accepted_count: [i32]) -> i32 = "bg_matcher_verify_draft"
+}
+
+/// Pure-Blood `pkg/grammar` constrained-decoding session (JSON Schema / Regex / EBNF).
+/// Wraps `pkg/grammar` (`bg_*`) handles safely and provides zero-copy bitmask filling for GPU `resample_row`.
+@derive(Copy)
+pub struct GrammarSession {
+    pub vocab_h: u64
+    pub grammar_h: u64
+    pub matcher_h: u64
+    pub mask_words: u32
+}
+
+/// Builds a `pkg/grammar` vocab handle from token strings (`offsets` + contiguous UTF-8 `data`).
+priv fn build_grammar_vocab(tokens: [str], stop_ids: [u32]) -> u64 needs { BgGrammarSys } {
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(tokens.len() + 1u64)
+    let data = std.bytes.Bytes.with_capacity(tokens.len() * 6u64)
+    offsets.push(0u32)
+    for t in tokens {
+        data.push_str(t)
+        offsets.push(data.len().to_u32())
+    }
+    BgGrammarSys.vocab_new(offsets, data, stop_ids, 0u32)
+}
+
+/// Frees a `pkg/grammar` vocab handle.
+pub fn free_grammar_vocab(vocab_h: u64) needs { BgGrammarSys } {
+    if vocab_h != 0u64 { BgGrammarSys.vocab_free(vocab_h) }
+}
+
+/// Compiles a `GrammarSpec` against an existing `pkg/grammar` vocab handle and allocates a matcher.
+pub fn GrammarSession.compile(vocab_h: u64, spec: GrammarSpec) -> Option<GrammarSession> needs { BgGrammarSys } {
+    if vocab_h == 0u64 { return .None }
+    let err_buf: [i32; 1] = [0i32; 1]
+    let gh: u64 = match spec {
+        .None => return .None
+        .JsonObject => BgGrammarSys.compile_json_schema(vocab_h, b"{\"type\":\"object\"}", 0u32)
+        .JsonSchema { schema_json } => BgGrammarSys.compile_json_schema(vocab_h, schema_json, 0u32)
+        .Regex { pattern } => BgGrammarSys.compile_regex(vocab_h, pattern, 0u32, mut err_buf)
+        .Ebnf { grammar: g_src } => BgGrammarSys.compile_ebnf(vocab_h, g_src, b"root")
+    }
+    if gh == 0u64 { return .None }
+    let mh: u64 = BgGrammarSys.matcher_new(gh)
+    if mh == 0u64 {
+        BgGrammarSys.grammar_free(gh)
+        return .None
+    }
+    let words: u32 = BgGrammarSys.vocab_mask_words(vocab_h)
+    .Some(GrammarSession { vocab_h, grammar_h: gh, matcher_h: mh, mask_words: words })
+}
+
+pub fn GrammarSession.fill_bitmask(s: GrammarSession, mut out_words: [u32]) -> bool needs { BgGrammarSys } {
+    BgGrammarSys.matcher_fill_bitmask(s.matcher_h, mut out_words) == 0i32
+}
+
+pub fn GrammarSession.accept_token(s: GrammarSession, token_id: i32) -> bool needs { BgGrammarSys } {
+    BgGrammarSys.matcher_accept_token(s.matcher_h, token_id) == 1i32
+}
+
+pub fn GrammarSession.verify_draft(
+    s: GrammarSession,
+    draft_tokens: [i32],
+    mut out_bitmask: [u32],
+    mut out_accepted: [i32],
+) -> bool needs { BgGrammarSys } {
+    BgGrammarSys.matcher_verify_draft(s.matcher_h, draft_tokens, mut out_bitmask, mut out_accepted) == 0i32
+}
+
+pub fn GrammarSession.close(s: GrammarSession) needs { BgGrammarSys } {
+    if s.matcher_h != 0u64 { BgGrammarSys.matcher_free(s.matcher_h) }
+    if s.grammar_h != 0u64 { BgGrammarSys.grammar_free(s.grammar_h) }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Memory `Engine.Sim` Layer (zero GPU required)
+// ---------------------------------------------------------------------------
+
+priv struct SimFlight {
+    id: u64
+    tokens: Vec<str>
+    cursor: u64
+    max_tokens: u32
+    prompt_tokens: u32
+    cancelled: bool
+    started_ns: u64
+}
+
+priv struct SimState {
+    next_id: u64
+    model_id: str
+    flights: Vec<SimFlight>
+    trim_calls: u64
+}
+
+priv fn default_sim_tokens(req: GenRequest) -> Vec<str> {
+    match req.grammar {
+        .JsonObject | .JsonSchema { .. } => {
+            ["{\"status\":", "\"ok\",", "\"engine\":", "\"basalt-blood\"}"]
+        }
+        _ => {
+            if req.prompt.contains("use_xml_tool") {
+                [
+                    "Checking file.</think>",
+                    "<tool_call>\n<function=read>\n<parameter=path>\nstatus.txt\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_parallel_tools") {
+                [
+                    "Reading both.</think>",
+                    "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>\n",
+                    "<tool_call>\n<function=read>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_literal_xml_tool") {
+                [
+                    "</think>",
+                    "<tool_call>\n<function=edit>\n<parameter=path>\ndoc.xml\n</parameter>\n<parameter=content>\n<parameter=x>keep</parameter>\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_bad_tool") {
+                [
+                    "</think>",
+                    "<tool_call>\n<function=broken>\n<parameter=x>unterminated",
+                    "</tool_call>",
+                ]
+            } else if req.prompt.contains("use_tool") {
+                [
+                    "Thinking", " about", " tool.</think>\n",
+                    "Sure! <tool_call>",
+                    "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seattle\"}}",
+                    "</tool_call>",
+                ]
+            } else if req.enable_thinking {
+                ["Let", " me", " check.</think>\n", "Hello", " from", " Basalt-Blood", "!"]
+            } else {
+                ["Hello", " from", " Basalt-Blood", "!"]
+            }
+        }
+    }
+}
+
+priv fn sim_state_mutex(model_id: str) -> std.sync.Mutex<SimState> {
+    std.sync.Mutex.new(SimState {
+        next_id: 1u64,
+        model_id: model_id.clone(),
+        flights: [],
+        trim_calls: 0u64,
+    })
+}
+
+pub layer Engine.Sim(model_id: str): Engine {
+    let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id)
+
+    fn info() -> ModelInfo {
+        let mid = state.with { s => s.model_id.clone() }
+        ModelInfo {
+            model_id: mid,
+            arch: "qwen4exp",
+            chat_format: "qwen4",
+            backend_name: "basalt-blood-sim",
+            n_layers: 40u64,
+            n_embd: 2048u64,
+            n_vocab: 151_936u64,
+            context_length: 32_768u64,
+            loaded: true,
+            vram_used_mib: 0u64,
+            vram_total_mib: 16_376u64,
+            ram_used_mib: 4u64,
+            quant: "SIM",
+            kv_format: "int8",
+            n_expert: 0u64,
+            n_expert_used: 0u64,
+            expert_slots: 0u64,
+            expert_total: 0u64,
+            vram_used_bytes: 0u64,
+            vram_total_bytes: 16_376u64 * 1024u64 * 1024u64,
+            kv_mapped_bytes: 0u64,
+            expert_vram_bytes: 0u64,
+            ram_total_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+            ram_available_bytes: 48u64 * 1024u64 * 1024u64 * 1024u64,
+        }
+    }
+
+    fn start(req: GenRequest) -> u64 fails { EngineError } {
+        let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
+        let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
+        let toks = default_sim_tokens(req)
+        let now = std.perf.now_ns()
+        state.with { mut s =>
+            let id = s.next_id
+            s.next_id += 1u64
+            s.flights.push(SimFlight {
+                id,
+                tokens: toks,
+                cursor: 0u64,
+                max_tokens: max_t,
+                prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
+                cancelled: false,
+                started_ns: now,
+            })
+            id
+        }
+    }
+
+    fn next_step(handle: u64) -> StepEvent {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    if s.flights[i].cancelled {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: s.flights[i].cursor.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    let cur = s.flights[i].cursor
+                    if cur >= s.flights[i].max_tokens.to_u64() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "length",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    if cur >= s.flights[i].tokens.len() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.1,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    let tok_text = s.flights[i].tokens[cur].clone()
+                    s.flights[i].cursor = cur + 1u64
+                    return .Token { token_id: (1000u64 + cur).to_i32(), text: tok_text }
+                }
+            }
+            .Failed { message: "unknown flight handle" }
+        }
+    }
+
+    fn cancel(handle: u64) {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    s.flights[i].cancelled = true
+                    break
+                }
+            }
+        }
+    }
+
+    fn release(handle: u64) {
+        state.with { mut s =>
+            let idx_opt: Option<u64> = .None
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    idx_opt = .Some(i)
+                    break
+                }
+            }
+            if idx_opt is .Some(idx) {
+                let last = s.flights.len() - 1u64
+                if idx != last {
+                    let tail = s.flights.pop() catch { std.NotFound {} => return }
+                    let _ = std.mem.replace(mut s.flights[idx], move tail)
+                } else {
+                    s.flights.truncate(last)
+                }
+            }
+        }
+    }
+
+    fn trim() -> TrimReport fails { EngineError } {
+        state.with { mut s => s.trim_calls += 1u64 }
+        TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }
+    }
+}

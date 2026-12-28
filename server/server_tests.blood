@@ -1,0 +1,405 @@
+namespace basalt_blood.server
+
+@budget(max_heap_allocs: 0)
+priv fn write_sse_frames_zero_alloc(mut out: std.bytes.Bytes) {
+    out.clear()
+    write_openai_chat_sse_delta(mut out, b"chatcmpl-1", 1700000000u64, b"qwen4", false, b"Hello ", b"", b"")
+    write_anthropic_sse_delta(mut out, 0u64, b"text_delta", b"text", b"world!")
+}
+
+test "steady-state OpenAI and Anthropic SSE frame serialization allocates zero heap memory" {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    write_sse_frames_zero_alloc(mut buf)
+    let text = buf.to_str()?
+    assert text.contains("\"chat.completion.chunk\"")
+    assert text.contains("\"Hello \"")
+    assert text.contains("event: content_block_delta")
+    assert text.contains("\"world!\"")
+}
+
+test "BasaltExchange handles health, models, trim, metrics, and error validation via TestServer" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+
+        let r_health = srv.get("/health")
+        assert r_health.status == 200u16
+        assert r_health.header("access-control-allow-origin") == .Some("*")
+        let h_txt = r_health.body_text()?
+        assert h_txt.contains("\"loaded\":true")
+        assert h_txt.contains("Qwen4-35B-A3B-NVFP4")
+
+        let r_models = srv.get("/v1/models")
+        assert r_models.status == 200u16
+        assert r_models.body_text()?.contains("\"object\":\"list\"")
+
+        let r_trim = srv.call(http.TestReq.post("/v1/trim").body_text("{}"))
+        assert r_trim.status == 200u16
+        assert r_trim.body_text()?.contains("\"ok\":true")
+
+        // Trap-free 400 on malformed JSON and n != 1
+        let r_bad = srv.call(http.TestReq.post("/v1/chat/completions").body_text("{not-json"))
+        assert r_bad.status == 400u16
+        let r_n2 = srv.call(http.TestReq.post("/v1/chat/completions").body_json("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}"))
+        assert r_n2.status == 400u16
+
+        let r_metrics = srv.get("/metrics")
+        assert r_metrics.status == 200u16
+        assert r_metrics.body_text()?.contains("basalt_requests_total")
+    }
+}
+
+test "BasaltExchange streams OpenAI chat SSE with reasoning, tool calls, and usage via Outcome.Pull" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+
+        // Streaming OpenAI chat with reasoning
+        let req_body = "{\"model\":\"Qwen4-35B-A3B-NVFP4\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        let r_sse = srv.call(http.TestReq.post("/v1/chat/completions").body_json(req_body))
+        assert r_sse.status == 200u16
+        let sse = r_sse.body_text()?
+        assert sse.contains("\"reasoning_content\":\"Let\"")
+        assert sse.contains("\"content\":\"Hello\"")
+        assert sse.contains("\"usage\":{\"prompt_tokens\":")
+        assert sse.contains("data: [DONE]")
+
+        // Streaming OpenAI chat with tool call
+        let tool_req = "{\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"use_tool\"}]}"
+        let r_tool = srv.call(http.TestReq.post("/v1/chat/completions").body_json(tool_req))
+        assert r_tool.status == 200u16
+        let tool_sse = r_tool.body_text()?
+        assert tool_sse.contains("\"tool_calls\"")
+        assert tool_sse.contains("\"name\":\"get_weather\"")
+        assert tool_sse.contains("\"finish_reason\":\"tool_calls\"")
+
+        // Non-streaming JSON Schema request
+        let js_req = "{\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"json\"}]}"
+        let r_js = srv.call(http.TestReq.post("/v1/chat/completions").body_json(js_req))
+        assert r_js.status == 200u16
+        assert r_js.body_text()?.contains("basalt-blood")
+    }
+}
+
+test "BasaltExchange streams Anthropic /v1/messages SSE and non-streaming JSON" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+        let body = "{\"model\":\"Qwen4-35B-A3B-NVFP4\",\"max_tokens\":64,\"stream\":true,\"thinking\":{\"type\":\"enabled\"},\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        let r = srv.call(http.TestReq.post("/v1/messages").body_json(body))
+        assert r.status == 200u16
+        let txt = r.body_text()?
+        assert txt.contains("event: message_start")
+        assert txt.contains("\"type\":\"thinking_delta\"")
+        assert txt.contains("\"type\":\"text_delta\"")
+        assert txt.contains("event: message_delta")
+        assert txt.contains("event: message_stop")
+
+        let non_stream = "{\"model\":\"Qwen4-35B-A3B-NVFP4\",\"max_tokens\":64,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        let r2 = srv.call(http.TestReq.post("/v1/messages").body_json(non_stream))
+        assert r2.status == 200u16
+        let t2 = r2.body_text()?
+        assert t2.contains("\"type\":\"message\"")
+        assert t2.contains("\"stop_reason\":\"end_turn\"")
+    }
+}
+
+test "BasaltApp works end-to-end via http.Call.Loopback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        basalt_blood.engine.Engine.Sim("loopback-sim"),
+        BasaltApp(""),
+        http.Call.Loopback,
+    } {
+        let r = http.call_req(http.TestReq.get("/health"))
+        assert r.status == 200u16
+        assert r.body_text()?.contains("loopback-sim")
+
+        let chat_req = http.TestReq.post("/v1/chat/completions")
+            .body_json("{\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}")
+        let r2 = http.call_req(chat_req)
+        assert r2.status == 200u16
+        assert r2.body_text()?.contains("Hello from Basalt-Blood!")
+    }
+}
+
+test "BasaltExchange serves Web UI assets under /, /api-monitor, /web/{file}, and /fonts/{file} with MIME types" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-abliterated-NVFP4"),
+        BasaltExchange("/ui"),
+    } {
+        std.sys.Fs.make_dir_all("/ui/fonts")?
+        std.sys.write_text("/ui/index.html", "<!doctype html><title>Basalt-Ada</title>")?
+        std.sys.write_text("/ui/app.css", "body { color: #fff; }")?
+        std.sys.write_text("/ui/shell.js", "console.log('ok');")?
+        std.sys.write_text("/ui/mark.svg", "<svg/>")?
+        std.sys.Fs.write("/ui/fonts/geist-latin-wght.woff2", [0x77u8, 0x4Fu8, 0x46u8, 0x32u8])?
+        std.sys.Fs.write("/ui/salty-card-hex.webp", [0x52u8, 0x49u8, 0x46u8, 0x46u8])?
+
+        let srv = http.TestServer.new()?
+
+        let r_idx = srv.get("/")
+        assert r_idx.status == 200u16
+        assert r_idx.header("content-type") == .Some("text/html; charset=utf-8")
+        assert r_idx.body_text()?.contains("Basalt-Ada")
+
+        let r_mon_page = srv.get("/api-monitor")
+        assert r_mon_page.status == 200u16
+        assert r_mon_page.header("content-type") == .Some("text/html; charset=utf-8")
+        assert r_mon_page.body_text()?.contains("Basalt-Ada")
+
+        let r_css = srv.get("/web/app.css")
+        assert r_css.status == 200u16
+        assert r_css.header("content-type") == .Some("text/css; charset=utf-8")
+
+        let r_js = srv.get("/web/shell.js")
+        assert r_js.status == 200u16
+        assert r_js.header("content-type") == .Some("text/javascript; charset=utf-8")
+
+        let r_svg = srv.get("/web/mark.svg")
+        assert r_svg.status == 200u16
+        assert r_svg.header("content-type") == .Some("image/svg+xml")
+
+        let r_webp = srv.get("/web/salty-card-hex.webp")
+        assert r_webp.status == 200u16
+        assert r_webp.header("content-type") == .Some("image/webp")
+
+        let r_font = srv.get("/fonts/geist-latin-wght.woff2")
+        assert r_font.status == 200u16
+        assert r_font.header("content-type") == .Some("font/woff2")
+
+        let r_miss = srv.get("/web/does-not-exist.js")
+        assert r_miss.status == 404u16
+    }
+}
+
+test "BasaltExchange UI telemetry endpoints, monitor capture, pricing, logs, and SSE streams work cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-abliterated-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+
+        // Status, v1/status, props, slots, JSON metrics, docs/config stubs
+        let r_status = srv.get("/status")
+        assert r_status.status == 200u16
+        assert r_status.body_text()?.contains("\"busy\":false")
+
+        let r_v1s = srv.get("/v1/status")
+        assert r_v1s.status == 200u16
+        assert r_v1s.body_text()?.contains("Qwen4-35B-A3B-abliterated-NVFP4")
+
+        let r_props = srv.get("/props")
+        assert r_props.status == 200u16
+        assert r_props.body_text()?.contains("\"total_slots\":1")
+
+        let r_slots = srv.get("/slots")
+        assert r_slots.status == 200u16
+        assert r_slots.body_text()?.contains("\"state\":\"idle\"")
+
+        let r_mjson = srv.get("/metrics?format=json")
+        assert r_mjson.status == 200u16
+        let mj = r_mjson.body_text()?
+        assert mj.contains("\"build\":{\"version\":")
+        assert mj.contains("\"status\":{\"value\":\"loaded\"}")
+        assert !mj.contains("\"engine\":{\"version\"")
+
+        let r_docs = srv.get("/api/docs/search?q=basalt")
+        assert r_docs.status == 200u16
+        assert r_docs.body_text()?.contains("\"results\":[]")
+
+        let r_cfg = srv.call(http.TestReq.post("/api/config/read").body_json("{}"))
+        assert r_cfg.status == 200u16
+        assert r_cfg.body_text()?.contains("\"why\":\"no-file\"")
+
+        // Stream a chat prompt with chat_template_kwargs.enable_thinking=false
+        let req_body = "{\"model\":\"Qwen4-35B-A3B-abliterated-NVFP4\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        let r_chat = srv.call(http.TestReq.post("/v1/chat/completions").body_json(req_body))
+        assert r_chat.status == 200u16
+        let sse_txt = r_chat.body_text()?
+        assert sse_txt.contains("\"content\":\"Hello\"")
+        assert sse_txt.contains("\"timings\":{")
+        assert !sse_txt.contains("\"reasoning_content\"")
+
+        // Monitor records the completed request and serves detail by id
+        let r_mon = srv.get("/api/monitor")
+        assert r_mon.status == 200u16
+        let mon_list = r_mon.body_text()?
+        assert mon_list.contains("\"id\":\"chatcmpl-1\"")
+        assert mon_list.contains("\"state\":\"completed\"")
+
+        let r_det = srv.get("/api/monitor?id=chatcmpl-1")
+        assert r_det.status == 200u16
+        let det_txt = r_det.body_text()?
+        assert det_txt.contains("\"output\":\"Hello from Basalt-Blood!\"")
+        assert det_txt.contains("\"input\":")
+
+        let r_mon_404 = srv.get("/api/monitor?id=missing")
+        assert r_mon_404.status == 404u16
+
+        // Logs endpoint captured the request completion line
+        let r_logs = srv.get("/api/logs")
+        assert r_logs.status == 200u16
+        assert r_logs.body_text()?.contains("chatcmpl-1")
+
+        // Pricing and totals reset
+        let r_price = srv.call(http.TestReq.post("/api/pricing").body_json("{\"cost_input_per_million\":1.5,\"cost_output_per_million\":2.5}"))
+        assert r_price.status == 200u16
+        assert r_price.body_text()?.contains("\"cost_input_per_million\":1.50")
+
+        let r_reset = srv.call(http.TestReq.post("/api/totals-reset").body_json("{}"))
+        assert r_reset.status == 200u16
+        assert r_reset.body_text()?.contains("\"status\":\"reset\"")
+
+        // Monitor clear
+        let r_clr = srv.call(http.TestReq.post("/api/monitor/clear").body_json("{}"))
+        assert r_clr.status == 200u16
+        assert r_clr.body_text()?.contains("\"remaining\":0")
+
+        // SSE stream endpoints return 200 text/event-stream
+        let r_sse_st = srv.get("/api/state/stream")
+        assert r_sse_st.status == 200u16
+        assert r_sse_st.header("content-type") == .Some("text/event-stream")
+
+        let r_sse_lg = srv.get("/api/logs/stream")
+        assert r_sse_lg.status == 200u16
+        assert r_sse_lg.header("content-type") == .Some("text/event-stream")
+    }
+}
+
+test "BasaltExchange handles Qwen4 XML tool calls, parallel calls, literal XML args, malformed calls, and tool_choice validation" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+        let read_tool = "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}"
+        let edit_tool = "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}}"
+
+        // 1. Streaming Qwen4 XML tool call -> structured delta.tool_calls + finish_reason="tool_calls"
+        let r_xml_sse = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[$read_tool],\"messages\":[{\"role\":\"user\",\"content\":\"use_xml_tool\"}]}"
+        ))
+        assert r_xml_sse.status == 200u16
+        let xml_sse = r_xml_sse.body_text()?
+        assert xml_sse.contains("\"reasoning_content\":\"Checking file.\"")
+        assert xml_sse.contains("\"tool_calls\":[{\"index\":0,\"id\":\"call_")
+        assert xml_sse.contains("\"name\":\"read\"")
+        assert xml_sse.contains("\"arguments\":\"{\\\"path\\\":\\\"status.txt\\\"}\"")
+        assert xml_sse.contains("\"finish_reason\":\"tool_calls\"")
+        assert xml_sse.contains("\"cached_tokens\":0")
+        assert xml_sse.contains("\"cache_n\":0")
+
+        // 2. Non-streaming Qwen4 XML tool call -> content:null, message.tool_calls, finish_reason="tool_calls"
+        let r_xml_ns = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$read_tool],\"messages\":[{\"role\":\"user\",\"content\":\"use_xml_tool\"}]}"
+        ))
+        assert r_xml_ns.status == 200u16
+        let xml_ns = r_xml_ns.body_text()?
+        let c_ns = std.json.Cursor.new(xml_ns)
+        let ch0 = c_ns.field("choices")?.index(0u64)?
+        assert ch0.field("finish_reason")?.as_str()? == "tool_calls"
+        let msg0 = ch0.field("message")?
+        assert msg0.field("content")?.kind()? is .Null
+        let tc0 = msg0.field("tool_calls")?.index(0u64)?
+        assert tc0.field("function")?.field("name")?.as_str()? == "read"
+        assert tc0.field("function")?.field("arguments")?.as_str()? == "{\"path\":\"status.txt\"}"
+
+        // 3. Parallel tool calls (streaming + non-streaming)
+        let r_par = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$read_tool],\"messages\":[{\"role\":\"user\",\"content\":\"use_parallel_tools\"}]}"
+        ))
+        assert r_par.status == 200u16
+        let c_par = std.json.Cursor.new(r_par.body_text()?)
+        let par_tcs = c_par.field("choices")?.index(0u64)?.field("message")?.field("tool_calls")?
+        assert par_tcs.index(0u64)?.field("function")?.field("arguments")?.as_str()? == "{\"path\":\"a.txt\"}"
+        assert par_tcs.index(1u64)?.field("function")?.field("arguments")?.as_str()? == "{\"path\":\"b.txt\"}"
+
+        // 4. Literal XML <parameter> inside edit arguments
+        let r_lit = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$edit_tool],\"messages\":[{\"role\":\"user\",\"content\":\"use_literal_xml_tool\"}]}"
+        ))
+        assert r_lit.status == 200u16
+        let c_lit = std.json.Cursor.new(r_lit.body_text()?)
+        let lit_args = c_lit.field("choices")?.index(0u64)?.field("message")?.field("tool_calls")?.index(0u64)?.field("function")?.field("arguments")?.as_str()?
+        let c_lit_args = std.json.Cursor.new(lit_args)
+        assert c_lit_args.field("path")?.as_str()? == "doc.xml"
+        assert c_lit_args.field("content")?.as_str()? == "<parameter=x>keep</parameter>"
+
+        // 5. Malformed tool call NEVER emits empty tool_calls:[] + finish_reason="tool_calls"
+        let r_bad_ns = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$read_tool],\"messages\":[{\"role\":\"user\",\"content\":\"use_bad_tool\"}]}"
+        ))
+        assert r_bad_ns.status == 200u16
+        let bad_ns = r_bad_ns.body_text()?
+        assert !bad_ns.contains("\"tool_calls\":[]")
+        let c_bad = std.json.Cursor.new(bad_ns)
+        assert c_bad.field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == "stop"
+
+        // 6. tool_choice=none disables tool parsing even if tools are passed
+        let r_none = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$read_tool],\"tool_choice\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"use_xml_tool\"}]}"
+        ))
+        assert r_none.status == 200u16
+        let c_none = std.json.Cursor.new(r_none.body_text()?)
+        assert c_none.field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == "stop"
+        assert c_none.field("choices")?.index(0u64)?.field("message")?.opt_field("tool_calls")? is .None
+
+        // 7. tool_choice validation returns 400 on invalid / unknown / missing tools
+        let r_400_a = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"tool_choice\":\"bogus\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        ))
+        assert r_400_a.status == 400u16
+        let r_400_b = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        ))
+        assert r_400_b.status == 400u16
+        let r_400_c = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"tools\":[$read_tool],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"missing_fn\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        ))
+        assert r_400_c.status == 400u16
+
+        // 8. Multi-turn request carrying assistant.tool_calls + role:"tool" succeeds
+        let r_mt = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":false,\"tools\":[$read_tool],\"messages\":[{\"role\":\"user\",\"content\":\"read status.txt\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"status.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"OK\"}]}"
+        ))
+        assert r_mt.status == 200u16
+    }
+}

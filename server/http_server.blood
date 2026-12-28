@@ -1,0 +1,1768 @@
+namespace basalt_blood.server
+
+// Route IDs
+priv const ROUTE_HEALTH: u32 = 1u32
+priv const ROUTE_MODELS: u32 = 2u32
+priv const ROUTE_CHAT: u32 = 3u32
+priv const ROUTE_COMPLETIONS: u32 = 4u32
+priv const ROUTE_MESSAGES: u32 = 5u32
+priv const ROUTE_TRIM: u32 = 6u32
+priv const ROUTE_METRICS: u32 = 7u32
+priv const ROUTE_INDEX: u32 = 8u32
+priv const ROUTE_STATIC_1: u32 = 9u32
+priv const ROUTE_STATIC_2: u32 = 10u32
+priv const ROUTE_OPTIONS_CHAT: u32 = 11u32
+priv const ROUTE_OPTIONS_COMP: u32 = 12u32
+priv const ROUTE_OPTIONS_MSG: u32 = 13u32
+priv const ROUTE_OPTIONS_MODELS: u32 = 14u32
+priv const ROUTE_STATIC_WEB: u32 = 15u32
+priv const ROUTE_API_MONITOR_PAGE: u32 = 16u32
+priv const ROUTE_STATUS: u32 = 17u32
+priv const ROUTE_V1_STATUS: u32 = 18u32
+priv const ROUTE_PROPS: u32 = 19u32
+priv const ROUTE_SLOTS: u32 = 20u32
+priv const ROUTE_STATE_STREAM: u32 = 21u32
+priv const ROUTE_LOGS: u32 = 22u32
+priv const ROUTE_LOGS_STREAM: u32 = 23u32
+priv const ROUTE_MONITOR: u32 = 24u32
+priv const ROUTE_MONITOR_CLEAR: u32 = 25u32
+priv const ROUTE_PRICING: u32 = 26u32
+priv const ROUTE_TOTALS_RESET: u32 = 27u32
+priv const ROUTE_DOCS_SEARCH: u32 = 28u32
+priv const ROUTE_DOCS_READ: u32 = 29u32
+priv const ROUTE_SALTY_CONFIG: u32 = 30u32
+priv const ROUTE_SALTY_PROPOSE: u32 = 31u32
+priv const ROUTE_SALTY_SAVE: u32 = 32u32
+priv const ROUTE_CONFIG_READ: u32 = 33u32
+priv const ROUTE_CONFIG_CHECK: u32 = 34u32
+priv const ROUTE_CONFIG_MERGE: u32 = 35u32
+priv const ROUTE_CONFIG_SAVE: u32 = 36u32
+priv const ROUTE_LOAD: u32 = 37u32
+priv const ROUTE_UNLOAD: u32 = 38u32
+priv const ROUTE_SLEEP: u32 = 39u32
+priv const ROUTE_WAKE: u32 = 40u32
+priv const ROUTE_API_HEALTH: u32 = 41u32
+priv const ROUTE_MODELS_ALT: u32 = 42u32
+priv const ROUTE_LOAD_ROOT: u32 = 43u32
+priv const ROUTE_LOAD_MODELS: u32 = 44u32
+priv const ROUTE_UNLOAD_ROOT: u32 = 45u32
+priv const ROUTE_UNLOAD_MODELS: u32 = 46u32
+priv const ROUTE_MESSAGES_V1V1: u32 = 47u32
+priv const ROUTE_OPTIONS_MSG_V1V1: u32 = 48u32
+
+priv const SSE_TOPIC_STATE: str = "state"
+priv const SSE_TOPIC_LOGS: str = "logs"
+
+@derive(Copy, Eq)
+priv enum AnthBlockKind {
+    None
+    Thinking
+    Text
+    ToolUse
+}
+
+priv struct StreamEmitState {
+    flight_id: u64
+    kind: ApiKind
+    req_id_str: str
+    path: str
+    model: str
+    created: u64
+    include_usage: bool
+    tools: Vec<basalt_blood.chat.ToolDef>
+    tool_index: u64
+    anth_block_idx: u64
+    anth_open_kind: AnthBlockKind
+    anth_used_tool: bool
+}
+
+priv struct ActiveFlight {
+    request_id: u64
+    engine_handle: u64
+    sent_header: bool
+    started_ns: u64
+    first_token_ns: u64
+    got_first_token: bool
+    prompt_tokens_est: u32
+    emit: StreamEmitState
+    parser: basalt_blood.chat.StreamOutputParser
+    mon_output: std.bytes.Bytes
+    mon_reasoning: std.bytes.Bytes
+    mon_tools: Vec<MonitorToolCall>
+}
+
+priv struct ServerMetrics {
+    registry: metrics.Registry
+    requests_total: metrics.Counter
+    prompt_tokens_total: metrics.Counter
+    completion_tokens_total: metrics.Counter
+    active_streams: metrics.Gauge
+    ttft_seconds: metrics.Histogram
+}
+
+priv fn init_metrics() -> ServerMetrics {
+    let reg = metrics.Registry.new()
+    let reqs = reg.counter("basalt_requests_total", "Total inference API requests served") ?? metrics.Counter.new()
+    let ptoks = reg.counter("basalt_prompt_tokens_total", "Total prompt tokens processed") ?? metrics.Counter.new()
+    let ctoks = reg.counter("basalt_completion_tokens_total", "Total completion tokens generated") ?? metrics.Counter.new()
+    let active = reg.gauge("basalt_active_streams", "Currently open streaming SSE responses") ?? metrics.Gauge.new()
+    let buckets: [f64; 8] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]
+    let ttft = reg.histogram("basalt_ttft_seconds", "Time to first token in seconds", buckets) ?? metrics.Histogram.with_default_buckets()
+    ServerMetrics {
+        registry: reg,
+        requests_total: reqs,
+        prompt_tokens_total: ptoks,
+        completion_tokens_total: ctoks,
+        active_streams: active,
+        ttft_seconds: ttft,
+    }
+}
+
+priv fn close_metrics(move m: ServerMetrics) {
+    metrics.Registry.close(move m.registry)
+    metrics.Counter.close(move m.requests_total)
+    metrics.Counter.close(move m.prompt_tokens_total)
+    metrics.Counter.close(move m.completion_tokens_total)
+    metrics.Gauge.close(move m.active_streams)
+    metrics.Histogram.close(move m.ttft_seconds)
+}
+
+priv struct ServerState {
+    web_dir: str
+    next_flight_id: u64
+    flights: std.SecureMap<u64, ActiveFlight>
+    req_to_flight: std.SecureMap<u64, u64>
+    m: ServerMetrics
+    ui: UiTelemetryState
+}
+
+/// Thread-safe, atomic-RC shared server runtime connecting `BasaltExchangeShared` and `BasaltTicker`.
+pub linear struct ServerRuntime {
+    priv inner: std.sync.Shared<std.sync.Mutex<ServerState>>
+}
+
+priv fn unix_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn unix_now_sec() -> u64 needs { std.sys.Clock } {
+    unix_now_ms() / 1000u64
+}
+
+pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let flights = std.SecureMap.new<u64, ActiveFlight>()?
+    let req_map = std.SecureMap.new<u64, u64>()?
+    let now_sec = unix_now_sec()
+    let st = ServerState {
+        web_dir: web_dir.clone(),
+        next_flight_id: 1u64,
+        flights,
+        req_to_flight: req_map,
+        m: init_metrics(),
+        ui: init_ui_telemetry(now_sec),
+    }
+    ServerRuntime {
+        inner: std.sync.Shared.new_mutex(move st),
+    }
+}
+
+pub fn ServerRuntime.share(rt: ServerRuntime) -> ServerRuntime {
+    ServerRuntime {
+        inner: std.sync.Shared.share(rt.inner),
+    }
+}
+
+pub fn ServerRuntime.release(move rt: ServerRuntime) {
+    let ServerRuntime { inner } = move rt
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        close_metrics(move st.m)
+    }
+}
+
+/// Appends an informational line to the server's in-memory log ring (shown in Console Logs & footer ticker).
+pub fn ServerRuntime.log_info(rt: ServerRuntime, src: str, msg: str) needs { std.sys.Clock } {
+    let now_ms = unix_now_ms()
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        let _ = ring_push_log(mut st.ui, src, "info", msg, now_ms)
+    }
+}
+
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let post_plan = http.BodyPlan.Buffer { max_bytes: .Some(16_777_216u64) }
+    let ctrl_plan = http.BodyPlan.Buffer { max_bytes: .Some(65_536u64) }
+
+    // Health, models, status, props, slots, metrics
+    b.add_with_plan(.Get, "/health", ROUTE_HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/api/health", ROUTE_API_HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/status", ROUTE_STATUS, .Discard)?
+    b.add_with_plan(.Get, "/v1/status", ROUTE_V1_STATUS, .Discard)?
+    b.add_with_plan(.Get, "/v1/models", ROUTE_MODELS, .Discard)?
+    b.add_with_plan(.Get, "/models", ROUTE_MODELS_ALT, .Discard)?
+    b.add_with_plan(.Get, "/props", ROUTE_PROPS, .Discard)?
+    b.add_with_plan(.Get, "/slots", ROUTE_SLOTS, .Discard)?
+    b.add_with_plan(.Get, "/metrics", ROUTE_METRICS, .Discard)?
+
+    // Live UI telemetry, logs, and API request monitor
+    b.add_with_plan(.Get, "/api/state/stream", ROUTE_STATE_STREAM, .Discard)?
+    b.add_with_plan(.Get, "/api/logs", ROUTE_LOGS, .Discard)?
+    b.add_with_plan(.Get, "/api/logs/stream", ROUTE_LOGS_STREAM, .Discard)?
+    b.add_with_plan(.Get, "/api/monitor", ROUTE_MONITOR, .Discard)?
+    b.add_with_plan(.Post, "/api/monitor/clear", ROUTE_MONITOR_CLEAR, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/pricing", ROUTE_PRICING, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/totals-reset", ROUTE_TOTALS_RESET, ctrl_plan)?
+
+    // Console Salty / Config endpoints (clean responses so UI never 404s)
+    b.add_with_plan(.Get, "/api/docs/search", ROUTE_DOCS_SEARCH, .Discard)?
+    b.add_with_plan(.Get, "/api/docs/read", ROUTE_DOCS_READ, .Discard)?
+    b.add_with_plan(.Get, "/api/salty/config", ROUTE_SALTY_CONFIG, .Discard)?
+    b.add_with_plan(.Post, "/api/salty/propose", ROUTE_SALTY_PROPOSE, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/salty/save", ROUTE_SALTY_SAVE, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/config/read", ROUTE_CONFIG_READ, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/config/check", ROUTE_CONFIG_CHECK, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/config/merge", ROUTE_CONFIG_MERGE, ctrl_plan)?
+    b.add_with_plan(.Post, "/api/config/save", ROUTE_CONFIG_SAVE, ctrl_plan)?
+
+    // Model lifecycle controls
+    b.add_with_plan(.Post, "/v1/trim", ROUTE_TRIM, ctrl_plan)?
+    b.add_with_plan(.Post, "/v1/load", ROUTE_LOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/load", ROUTE_LOAD_ROOT, ctrl_plan)?
+    b.add_with_plan(.Post, "/models/load", ROUTE_LOAD_MODELS, ctrl_plan)?
+    b.add_with_plan(.Post, "/v1/unload", ROUTE_UNLOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/unload", ROUTE_UNLOAD_ROOT, ctrl_plan)?
+    b.add_with_plan(.Post, "/models/unload", ROUTE_UNLOAD_MODELS, ctrl_plan)?
+    b.add_with_plan(.Post, "/sleep", ROUTE_SLEEP, ctrl_plan)?
+    b.add_with_plan(.Post, "/wake", ROUTE_WAKE, ctrl_plan)?
+
+    // Inference routes (OpenAI & Anthropic)
+    b.add_with_plan(.Post, "/v1/chat/completions", ROUTE_CHAT, post_plan)?
+    b.add_with_plan(.Post, "/v1/completions", ROUTE_COMPLETIONS, post_plan)?
+    b.add_with_plan(.Post, "/v1/messages", ROUTE_MESSAGES, post_plan)?
+    b.add_with_plan(.Post, "/v1/v1/messages", ROUTE_MESSAGES_V1V1, post_plan)?
+
+    // Static Web UI shell & assets
+    b.add_with_plan(.Get, "/", ROUTE_INDEX, .Discard)?
+    b.add_with_plan(.Get, "/api-monitor", ROUTE_API_MONITOR_PAGE, .Discard)?
+    b.add_with_plan(.Get, "/web/{file}", ROUTE_STATIC_WEB, .Discard)?
+    b.add_with_plan(.Get, "/fonts/{file}", ROUTE_STATIC_2, .Discard)?
+    b.add_with_plan(.Get, "/{file}", ROUTE_STATIC_1, .Discard)?
+
+    // CORS preflight
+    b.add_with_plan(.Options, "/v1/chat/completions", ROUTE_OPTIONS_CHAT, .Discard)?
+    b.add_with_plan(.Options, "/v1/completions", ROUTE_OPTIONS_COMP, .Discard)?
+    b.add_with_plan(.Options, "/v1/messages", ROUTE_OPTIONS_MSG, .Discard)?
+    b.add_with_plan(.Options, "/v1/v1/messages", ROUTE_OPTIONS_MSG_V1V1, .Discard)?
+    b.add_with_plan(.Options, "/v1/models", ROUTE_OPTIONS_MODELS, .Discard)?
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn api_error_response(err: ApiError) -> http.Response {
+    json_response(err.status, format_error_json(err.code, err.message))
+}
+
+priv fn safe_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if seg == "." || seg == ".." || seg.contains("..") || seg.contains("/") || seg.contains("\\") {
+        return false
+    }
+    let b: [u8] = seg
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 { return false }
+    }
+    true
+}
+
+priv fn guess_mime(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".webp") { return "image/webp" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".woff") { return "font/woff" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv struct StaticAssetSpec {
+    web_dir: str
+    rel_a: str
+    rel_b: str = ""
+    cache_ctrl: str = "no-cache"
+}
+
+priv fn serve_static_file(spec: StaticAssetSpec) -> http.Response needs { std.sys.Fs } {
+    if spec.web_dir.is_empty() {
+        return json_response(404u16, format_error_json("not_found", "static web UI disabled (pass --web-dir)"))
+    }
+    if !safe_segment(spec.rel_a) {
+        return json_response(400u16, format_error_json("invalid_path", "invalid path segment"))
+    }
+    let p1 = std.path.join(spec.web_dir, spec.rel_a)
+    let full_path = if spec.rel_b.is_empty() {
+        p1
+    } else {
+        if !safe_segment(spec.rel_b) {
+            return json_response(400u16, format_error_json("invalid_path", "invalid path segment"))
+        }
+        std.path.join(p1, spec.rel_b)
+    }
+    match try std.sys.Fs.read(full_path) {
+        .Ok(bytes) => {
+            let res = http.Response.bytes(200u16, move bytes).with_content_type(guess_mime(full_path))
+            if spec.cache_ctrl.is_empty() { res } else { res.with_header("Cache-Control", spec.cache_ctrl) }
+        }
+        .Err(_) => json_response(404u16, format_error_json("not_found", "asset not found"))
+    }
+}
+
+priv fn query_param(req: http.Request, key: str) -> Option<str> {
+    let qbytes = req.query()
+    if qbytes.len() == 0u64 { return .None }
+    let qstr = std.text.from_utf8_lossy(qbytes)
+    let pairs = (try http.parse_query_pairs(qstr)).ok() ?? []
+    for pair in pairs {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_query_u64(req: http.Request, key: str) -> Option<u64> {
+    match query_param(req, key) {
+        .Some(v) => (try std.num.parse_u64(v)).ok()
+        .None => .None
+    }
+}
+
+priv fn api_kind_name(k: ApiKind) -> str {
+    match k {
+        .OpenAiChat | .OpenAiCompletion => "openai"
+        .AnthropicMessages => "anthropic"
+    }
+}
+
+priv fn route_path_label(route_id: u32) -> str {
+    match route_id {
+        ROUTE_CHAT => "/v1/chat/completions"
+        ROUTE_COMPLETIONS => "/v1/completions"
+        ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => "/v1/messages"
+        _ => "/v1/chat/completions"
+    }
+}
+
+priv fn grammar_format_label(g: basalt_blood.engine.GrammarSpec) -> str {
+    match g {
+        .None => ""
+        .JsonObject => "json_object"
+        .JsonSchema { .. } => "json_schema"
+        .Regex { .. } => "regex"
+        .Ebnf { .. } => "ebnf"
+    }
+}
+
+priv fn extract_monitor_tools(body: [u8]) -> Vec<MonitorToolInfo> {
+    try {
+        let out: Vec<MonitorToolInfo> = []
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) { return out }
+        let .Some(tc) = root.opt_field("tools")? else { return out }
+        if !(tc.kind()? is .Array) { return out }
+        let cur = tc
+        let count: u64 = 0u64
+        loop {
+            if count >= 64u64 { break }
+            let .Some(item) = cur.next_elem()? else { break }
+            if !(item.kind()? is .Object) { continue }
+            let fn_cur = match item.opt_field("function")? {
+                .Some(f) => f
+                .None => item
+            }
+            if !(fn_cur.kind()? is .Object) { continue }
+            if fn_cur.opt_str("name")? is .Some(name) {
+                let desc = fn_cur.str_or("description", "")?
+                out.push(MonitorToolInfo { name, description: desc })
+                count += 1u64
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn map_anthropic_stop(finish_reason: str, used_tool: bool) -> str {
+    if used_tool && finish_reason == "stop" { return "tool_use" }
+    if finish_reason == "length" { return "max_tokens" }
+    "end_turn"
+}
+
+priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if dst.len() >= MONITOR_TEXT_CAP { return }
+    let rem: u64 = MONITOR_TEXT_CAP - dst.len()
+    let n: u64 = if src.len() <= rem { src.len() } else { rem }
+    if n > 0u64 {
+        dst.push_bytes(src[0u64..n])
+    }
+}
+
+priv fn emit_parsed_channel_to_sse(
+    mut fl: StreamEmitState,
+    ch: basalt_blood.chat.ChannelKind,
+    sl: [u8],
+    mut out: std.bytes.Bytes,
+    mut mon_output: std.bytes.Bytes,
+    mut mon_reasoning: std.bytes.Bytes,
+    mut mon_tools: Vec<MonitorToolCall>,
+) {
+    if sl.len() == 0u64 { return }
+    match fl.kind {
+        .OpenAiChat => {
+            match ch {
+                .Reasoning => {
+                    push_capped_bytes(mut mon_reasoning, sl)
+                    write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                }
+                .Content => {
+                    push_capped_bytes(mut mon_output, sl)
+                    write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                }
+                .ToolCallJson => {
+                    if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
+                        let cid = "call_${fl.flight_id}_${fl.tool_index}"
+                        if mon_tools.len() < 32u64 {
+                            mon_tools.push(MonitorToolCall {
+                                id: cid.clone(),
+                                name: tc.name.clone(),
+                                arguments: tc.arguments_json.clone(),
+                            })
+                        }
+                        write_openai_chat_sse_tool_call(
+                            mut out,
+                            fl.req_id_str,
+                            fl.created,
+                            fl.model,
+                            fl.tool_index,
+                            cid,
+                            tc.name,
+                            tc.arguments_json,
+                        )
+                        fl.tool_index += 1u64
+                    } else {
+                        let clean = basalt_blood.chat.unmark_str(sl)
+                        push_capped_bytes(mut mon_output, clean)
+                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                    }
+                }
+            }
+        }
+        .OpenAiCompletion => {
+            push_capped_bytes(mut mon_output, sl)
+            write_openai_completion_sse(mut out, fl.req_id_str, fl.created, fl.model, sl, b"")
+        }
+        .AnthropicMessages => {
+            match ch {
+                .Reasoning => {
+                    push_capped_bytes(mut mon_reasoning, sl)
+                    if !(fl.anth_open_kind is .Thinking) {
+                        if !(fl.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            fl.anth_block_idx += 1u64
+                        }
+                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"thinking", b"", b"")
+                        fl.anth_open_kind = .Thinking
+                    }
+                    write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                }
+                .Content => {
+                    push_capped_bytes(mut mon_output, sl)
+                    if !(fl.anth_open_kind is .Text) {
+                        if !(fl.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            fl.anth_block_idx += 1u64
+                        }
+                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"text", b"", b"")
+                        fl.anth_open_kind = .Text
+                    }
+                    write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"text_delta", b"text", sl)
+                }
+                .ToolCallJson => {
+                    if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
+                        if !(fl.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            fl.anth_block_idx += 1u64
+                        }
+                        let cid = "toolu_${fl.flight_id}_${fl.tool_index}"
+                        fl.tool_index += 1u64
+                        fl.anth_used_tool = true
+                        if mon_tools.len() < 32u64 {
+                            mon_tools.push(MonitorToolCall {
+                                id: cid.clone(),
+                                name: tc.name.clone(),
+                                arguments: tc.arguments_json.clone(),
+                            })
+                        }
+                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"tool_use", cid, tc.name)
+                        write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"input_json_delta", b"partial_json", tc.arguments_json)
+                        fl.anth_open_kind = .ToolUse
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct NonStreamOutcome {
+    resp: http.Response
+    http_status: u16
+    finish_reason: str
+    error_msg: str
+    prompt_tokens: u32
+    reused_tokens: u32 = 0u32
+    completion_tokens: u32
+    prompt_ms: f64
+    decode_ms: f64
+    started_ns: u64
+    first_token_ns: u64
+    got_first_token: bool
+    expert_hits: i64
+    expert_lookups: i64
+    expert_offloaded: i64
+    expert_file_reads: i64
+    drafts_offered: u64 = 0u64
+    drafts_accepted: u64 = 0u64
+    draft_windows: u64 = 0u64
+    output_text: str
+    reasoning_text: str
+    response_json: str
+    tool_calls: Vec<MonitorToolCall>
+}
+
+/// Runs a complete non-streaming generation and formats OpenAI or Anthropic JSON.
+priv fn run_non_streaming(
+    parsed: ParsedRequest,
+    req_id_str: str,
+    req_id_num: u64,
+    created: u64,
+    uses_control_marks: bool,
+    move m: ServerMetrics,
+) -> NonStreamOutcome needs { basalt_blood.engine.Engine } {
+    defer close_metrics(move m)
+    let t_start = std.perf.now_ns()
+    let eng_h = basalt_blood.engine.Engine.start(parsed.gen) catch {
+        basalt_blood.engine.EngineError { kind, message } => {
+            let status: u16 = match kind {
+                .Busy => 503u16
+                .InvalidRequest => 400u16
+                _ => 500u16
+            }
+            let body = format_error_json("engine_error", message)
+            return NonStreamOutcome {
+                resp: json_response(status, body.clone()),
+                http_status: status,
+                finish_reason: "error",
+                error_msg: message,
+                prompt_tokens: 0u32,
+                completion_tokens: 0u32,
+                prompt_ms: 0.0,
+                decode_ms: 0.0,
+                started_ns: t_start,
+                first_token_ns: 0u64,
+                got_first_token: false,
+                expert_hits: 0i64,
+                expert_lookups: 0i64,
+                expert_offloaded: 0i64,
+                expert_file_reads: 0i64,
+                output_text: "",
+                reasoning_text: "",
+                response_json: body,
+                tool_calls: [],
+            }
+        }
+    }
+    defer basalt_blood.engine.Engine.release(eng_h)
+
+    let parser = basalt_blood.chat.StreamOutputParser.new(basalt_blood.chat.ParserOpts {
+        start_in_reasoning: parsed.start_in_reasoning,
+        parse_tools: parsed.parse_tools,
+        by_id: uses_control_marks,
+    })
+    if !parsed.forced_opening.is_empty() {
+        parser.seed_forced_opening(parsed.forced_opening)
+    }
+    let reasoning_buf = std.bytes.Bytes.with_capacity(256u64)
+    let content_buf = std.bytes.Bytes.with_capacity(256u64)
+    let tools_json: Vec<str> = []
+    let prompt_toks: u32 = 0u32
+    let reused_toks: u32 = 0u32
+    let comp_toks: u32 = 0u32
+    let prompt_ms: f64 = 0.0
+    let decode_ms: f64 = 0.0
+    let exp_hits: i64 = 0i64
+    let exp_lookups: i64 = 0i64
+    let exp_offloaded: i64 = 0i64
+    let exp_files: i64 = 0i64
+    let dr_offered: u64 = 0u64
+    let dr_accepted: u64 = 0u64
+    let dr_windows: u64 = 0u64
+    let finish_reason: str = "stop"
+    let got_first = false
+    let first_ns: u64 = 0u64
+
+    loop {
+        match basalt_blood.engine.Engine.next_step(eng_h) {
+            .Token { text, .. } => {
+                if !got_first {
+                    got_first = true
+                    first_ns = std.perf.now_ns()
+                    let dt_s: f64 = (first_ns - t_start).to_f64() / 1_000_000_000.0
+                    m.ttft_seconds.observe(dt_s)
+                }
+                if parsed.kind is .OpenAiCompletion {
+                    content_buf.push_str(text)
+                } else {
+                    parser.feed(text) { ch, sl =>
+                        match ch {
+                            .Reasoning => reasoning_buf.push_bytes(sl)
+                            .Content => content_buf.push_bytes(sl)
+                            .ToolCallJson => tools_json.push(std.text.from_utf8_lossy(sl))
+                        }
+                    }
+                }
+            }
+            .Done {
+                finish_reason: fr,
+                prompt_tokens,
+                completion_tokens,
+                prompt_ms: pms,
+                decode_ms: dms,
+                reused_tokens,
+                expert_hits,
+                expert_lookups,
+                expert_offloaded,
+                expert_file_reads,
+                drafts_offered,
+                drafts_accepted,
+                draft_windows,
+            } => {
+                finish_reason = fr
+                prompt_toks = prompt_tokens
+                reused_toks = reused_tokens
+                comp_toks = completion_tokens
+                prompt_ms = pms
+                decode_ms = dms
+                exp_hits = expert_hits
+                exp_lookups = expert_lookups
+                exp_offloaded = expert_offloaded
+                exp_files = expert_file_reads
+                dr_offered = drafts_offered
+                dr_accepted = drafts_accepted
+                dr_windows = draft_windows
+                break
+            }
+            .Failed { message } => {
+                let body = format_error_json("engine_error", message)
+                return NonStreamOutcome {
+                    resp: json_response(500u16, body.clone()),
+                    http_status: 500u16,
+                    finish_reason: "error",
+                    error_msg: message,
+                    prompt_tokens: prompt_toks,
+                    completion_tokens: comp_toks,
+                    prompt_ms,
+                    decode_ms,
+                    started_ns: t_start,
+                    first_token_ns: first_ns,
+                    got_first_token: got_first,
+                    expert_hits: 0i64,
+                    expert_lookups: 0i64,
+                    expert_offloaded: 0i64,
+                    expert_file_reads: 0i64,
+                    output_text: std.text.from_utf8_lossy(content_buf.view_of()),
+                    reasoning_text: std.text.from_utf8_lossy(reasoning_buf.view_of()),
+                    response_json: body,
+                    tool_calls: [],
+                }
+            }
+        }
+    }
+    if !(parsed.kind is .OpenAiCompletion) {
+        parser.finish { ch, sl =>
+            match ch {
+                .Reasoning => reasoning_buf.push_bytes(sl)
+                .Content => content_buf.push_bytes(sl)
+                .ToolCallJson => tools_json.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+    }
+    m.prompt_tokens_total.add(prompt_toks.to_u64())
+    m.completion_tokens_total.add(comp_toks.to_u64())
+
+    // Validate all extracted `<tool_call>` payloads up front so malformed calls never produce
+    // an empty `"tool_calls": []` array or a bogus `"finish_reason": "tool_calls"`.
+    let valid_calls: Vec<basalt_blood.chat.ParsedToolCall> = []
+    for ti in 0u64..tools_json.len() {
+        if basalt_blood.chat.parse_tool_call(tools_json[ti], parsed.tools) is .Some(tc) {
+            valid_calls.push(move tc)
+        } else {
+            content_buf.push_str(basalt_blood.chat.unmark_str(tools_json[ti]))
+        }
+    }
+
+    let mon_tools: Vec<MonitorToolCall> = []
+    let pred_tps: f64 = if decode_ms > 0.0 { comp_toks.to_f64() / (decode_ms / 1000.0) } else { 0.0 }
+    let prompt_tps: f64 = if prompt_ms > 0.0 { prompt_toks.to_f64() / (prompt_ms / 1000.0) } else { 0.0 }
+    let cached_toks: u64 = if reused_toks < prompt_toks { reused_toks.to_u64() } else { prompt_toks.to_u64() }
+    let out = std.bytes.Bytes.with_capacity(640u64 + content_buf.len() + reasoning_buf.len())
+    match parsed.kind {
+        .OpenAiChat => {
+            let eff_finish = if valid_calls.len() > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, req_id_str)
+            out.push_str(",\"object\":\"chat.completion\",\"created\":")
+            out.push_u64(created)
+            out.push_str(",\"model\":")
+            std.json.push_str(mut out, parsed.model)
+            out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+            if valid_calls.len() > 0u64 && content_buf.len() == 0u64 {
+                out.push_str("null")
+            } else {
+                std.json.push_str_bytes(mut out, content_buf.view_of())
+            }
+            if reasoning_buf.len() > 0u64 {
+                out.push_str(",\"reasoning_content\":")
+                std.json.push_str_bytes(mut out, reasoning_buf.view_of())
+            }
+            if valid_calls.len() > 0u64 {
+                out.push_str(",\"tool_calls\":[")
+                for ti in 0u64..valid_calls.len() {
+                    let tc = valid_calls[ti]
+                    if ti > 0u64 { out.push_byte(',') }
+                    let call_id = "call_${req_id_num}_${ti}"
+                    mon_tools.push(MonitorToolCall {
+                        id: call_id.clone(),
+                        name: tc.name.clone(),
+                        arguments: tc.arguments_json.clone(),
+                    })
+                    out.push_str("{\"id\":")
+                    std.json.push_str(mut out, call_id)
+                    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    std.json.push_str(mut out, tc.name)
+                    out.push_str(",\"arguments\":")
+                    std.json.push_str(mut out, tc.arguments_json)
+                    out.push_str("}}")
+                }
+                out.push_byte(']')
+            }
+            out.push_str("},\"finish_reason\":")
+            std.json.push_str(mut out, eff_finish)
+            out.push_str("}],\"usage\":{\"prompt_tokens\":")
+            out.push_u64(prompt_toks.to_u64())
+            out.push_str(",\"completion_tokens\":")
+            out.push_u64(comp_toks.to_u64())
+            out.push_str(",\"total_tokens\":")
+            out.push_u64(prompt_toks.to_u64() + comp_toks.to_u64())
+            out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+            out.push_u64(cached_toks)
+            out.push_str("}},\"timings\":{\"prompt_n\":")
+            out.push_u64(prompt_toks.to_u64())
+            out.push_str(",\"prompt_ms\":")
+            push_f64_1(mut out, prompt_ms)
+            out.push_str(",\"prompt_per_second\":")
+            push_f64_1(mut out, prompt_tps)
+            out.push_str(",\"predicted_n\":")
+            out.push_u64(comp_toks.to_u64())
+            out.push_str(",\"predicted_ms\":")
+            push_f64_1(mut out, decode_ms)
+            out.push_str(",\"predicted_per_second\":")
+            push_f64_1(mut out, pred_tps)
+            out.push_str(",\"cache_n\":")
+            out.push_u64(cached_toks)
+            out.push_str("}}")
+        }
+        .OpenAiCompletion => {
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, req_id_str)
+            out.push_str(",\"object\":\"text_completion\",\"created\":")
+            out.push_u64(created)
+            out.push_str(",\"model\":")
+            std.json.push_str(mut out, parsed.model)
+            out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+            std.json.push_str_bytes(mut out, content_buf.view_of())
+            out.push_str(",\"finish_reason\":")
+            std.json.push_str(mut out, finish_reason)
+            out.push_str("}],\"usage\":{\"prompt_tokens\":")
+            out.push_u64(prompt_toks.to_u64())
+            out.push_str(",\"completion_tokens\":")
+            out.push_u64(comp_toks.to_u64())
+            out.push_str(",\"total_tokens\":")
+            out.push_u64(prompt_toks.to_u64() + comp_toks.to_u64())
+            out.push_str("}}")
+        }
+        .AnthropicMessages => {
+            let stop_r = map_anthropic_stop(finish_reason, valid_calls.len() > 0u64)
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, req_id_str)
+            out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+            std.json.push_str(mut out, parsed.model)
+            out.push_str(",\"content\":[")
+            let wrote_b = false
+            if reasoning_buf.len() > 0u64 {
+                out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                std.json.push_str_bytes(mut out, reasoning_buf.view_of())
+                out.push_str(",\"signature\":\"\"}")
+                wrote_b = true
+            }
+            if content_buf.len() > 0u64 || (!wrote_b && valid_calls.len() == 0u64) {
+                if wrote_b { out.push_byte(',') }
+                out.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str_bytes(mut out, content_buf.view_of())
+                out.push_byte('}')
+                wrote_b = true
+            }
+            for ti in 0u64..valid_calls.len() {
+                let tc = valid_calls[ti]
+                if wrote_b { out.push_byte(',') }
+                wrote_b = true
+                let tool_id = "toolu_${req_id_num}_${ti}"
+                mon_tools.push(MonitorToolCall {
+                    id: tool_id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments_json.clone(),
+                })
+                out.push_str("{\"type\":\"tool_use\",\"id\":")
+                std.json.push_str(mut out, tool_id)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, tc.name)
+                out.push_str(",\"input\":")
+                out.push_str(tc.arguments_json)
+                out.push_byte('}')
+            }
+            out.push_str("],\"stop_reason\":")
+            std.json.push_str(mut out, stop_r)
+            out.push_str(",\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+            out.push_u64(prompt_toks.to_u64())
+            out.push_str(",\"output_tokens\":")
+            out.push_u64(comp_toks.to_u64())
+            out.push_str("}}")
+        }
+    }
+    let resp_str = std.text.from_utf8_lossy(out.view_of())
+    let resp = http.Response.bytes(200u16, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json; charset=utf-8")
+    NonStreamOutcome {
+        resp,
+        http_status: 200u16,
+        finish_reason,
+        error_msg: "",
+        prompt_tokens: prompt_toks,
+        reused_tokens: reused_toks,
+        completion_tokens: comp_toks,
+        prompt_ms,
+        decode_ms,
+        started_ns: t_start,
+        first_token_ns: first_ns,
+        got_first_token: got_first,
+        expert_hits: exp_hits,
+        expert_lookups: exp_lookups,
+        expert_offloaded: exp_offloaded,
+        expert_file_reads: exp_files,
+        drafts_offered: dr_offered,
+        drafts_accepted: dr_accepted,
+        draft_windows: dr_windows,
+        output_text: std.text.from_utf8_lossy(content_buf.view_of()),
+        reasoning_text: std.text.from_utf8_lossy(reasoning_buf.view_of()),
+        response_json: resp_str,
+        tool_calls: mon_tools,
+    }
+}
+
+priv fn publish_ui_updates(
+    rt: ServerRuntime,
+    info: basalt_blood.engine.ModelInfo,
+    push_state: bool,
+    push_log_after: Option<u64>,
+) needs { http.SseHub } {
+    let want_state = push_state && http.SseHub.subscriber_count(SSE_TOPIC_STATE) > 0u64
+    let want_logs = push_log_after is .Some(_) && http.SseHub.subscriber_count(SSE_TOPIC_LOGS) > 0u64
+    if !want_state && !want_logs { return }
+    let now_ns = std.perf.now_ns()
+    let (state_frame, log_frame): (Option<str>, Option<str>) = std.sync.Shared.with_mutex(rt.inner) { st =>
+        let sf: Option<str> = if want_state {
+            .Some(format_ui_state_json(st.ui, info, now_ns))
+        } else {
+            .None
+        }
+        let lf: Option<str> = match push_log_after {
+            .Some(prev_id) => if want_logs {
+                .Some(format_logs_stream_frame_json(st.ui, .Some(prev_id), 64u64, ""))
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        (sf, lf)
+    }
+    if state_frame is .Some(s) {
+        let _ = http.SseHub.publish(SSE_TOPIC_STATE, http.SseFrame { event: "state", id: "", data: move s })
+    }
+    if log_frame is .Some(l) {
+        let _ = http.SseHub.publish(SSE_TOPIC_LOGS, http.SseFrame { event: "logs", id: "", data: move l })
+    }
+}
+
+priv fn ensure_initial_hw_sample(rt: ServerRuntime) needs { HwTelemetry } {
+    let sampled: bool = std.sync.Shared.with_mutex(rt.inner) { st => st.ui.hw_sampled }
+    if !sampled {
+        let hw = HwTelemetry.sample()
+        let now_ns = std.perf.now_ns()
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            if !st.ui.hw_sampled {
+                record_tick_sample(mut st.ui, move hw, now_ns)
+            }
+        }
+    }
+}
+
+priv fn handle_exchange_request(
+    rt: ServerRuntime,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+) -> http.Outcome needs {
+    basalt_blood.engine.Engine,
+    HwTelemetry,
+    http.SseHub,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    if http.unmatched_response(req) is .Some(res) {
+        return .Reply(move res)
+    }
+    let now_ms: u64 = unix_now_ms()
+    let now_sec: u64 = now_ms / 1000u64
+    let now_ns: u64 = std.perf.now_ns()
+    match req.route_id {
+        ROUTE_OPTIONS_CHAT | ROUTE_OPTIONS_COMP | ROUTE_OPTIONS_MSG | ROUTE_OPTIONS_MSG_V1V1 | ROUTE_OPTIONS_MODELS => {
+            .Reply(http.Response.no_content())
+        }
+        ROUTE_HEALTH | ROUTE_API_HEALTH => {
+            let info = basalt_blood.engine.Engine.info()
+            .Reply(json_response(200u16, format_health_json(info)))
+        }
+        ROUTE_MODELS | ROUTE_MODELS_ALT => {
+            let info = basalt_blood.engine.Engine.info()
+            let started = std.sync.Shared.with_mutex(rt.inner) { st => st.ui.started_sec }
+            .Reply(json_response(200u16, format_models_json(info, started)))
+        }
+        ROUTE_STATUS => {
+            let info = basalt_blood.engine.Engine.info()
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_status_json(st.ui, info, now_ns) }
+            .Reply(json_response(200u16, move body))
+        }
+        ROUTE_V1_STATUS => {
+            let info = basalt_blood.engine.Engine.info()
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_v1_status_json(st.ui, info, now_sec) }
+            .Reply(json_response(200u16, move body))
+        }
+        ROUTE_PROPS => {
+            let info = basalt_blood.engine.Engine.info()
+            .Reply(json_response(200u16, format_props_json(info)))
+        }
+        ROUTE_SLOTS => {
+            let info = basalt_blood.engine.Engine.info()
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_slots_json(st.ui, info, now_ns) }
+            .Reply(json_response(200u16, move body))
+        }
+        ROUTE_METRICS => {
+            let fmt_q = query_param(req, "format") ?? ""
+            let accept_h = req.header("accept") ?? ""
+            let want_json = fmt_q == "json" || (accept_h.contains("application/json") && !accept_h.contains("text/plain"))
+            if want_json {
+                ensure_initial_hw_sample(rt)
+                let info = basalt_blood.engine.Engine.info()
+                let body = std.sync.Shared.with_mutex(rt.inner) { st => format_ui_state_json(st.ui, info, now_ns) }
+                .Reply(json_response(200u16, move body))
+            } else {
+                let text = std.sync.Shared.with_mutex(rt.inner) { st => st.m.registry.export_prometheus() }
+                .Reply(http.Response.text(200u16, move text).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+            }
+        }
+        ROUTE_STATE_STREAM => {
+            ensure_initial_hw_sample(rt)
+            let info = basalt_blood.engine.Engine.info()
+            let snap = std.sync.Shared.with_mutex(rt.inner) { st => format_ui_state_json(st.ui, info, now_ns) }
+            let _ = http.SseHub.subscribe(meta.conn_id, SSE_TOPIC_STATE)
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "state", id: "", data: move snap })
+            .Sse {
+                head: http.ResponseHead.sse(),
+                config: http.SseConfig { max_queue_bytes: 524_288u64, heartbeat_ms: 10_000u64, write_timeout_ms: 15_000u64 },
+                flight: http.FlightId.new(0u64),
+            }
+        }
+        ROUTE_LOGS => {
+            let after: u64 = parse_query_u64(req, "after") ?? 0u64
+            let raw_lim: u64 = parse_query_u64(req, "limit") ?? 300u64
+            let lim: u64 = if raw_lim == 0u64 { 300u64 } else if raw_lim > 500u64 { 500u64 } else { raw_lim }
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_logs_json(st.ui, after, lim) }
+            .Reply(json_response(200u16, move body))
+        }
+        ROUTE_LOGS_STREAM => {
+            let after_opt = parse_query_u64(req, "after")
+            let raw_lim: u64 = parse_query_u64(req, "limit") ?? 300u64
+            let lim: u64 = if raw_lim == 0u64 { 300u64 } else if raw_lim > 500u64 { 500u64 } else { raw_lim }
+            let inst = query_param(req, "instance") ?? ""
+            let snap = std.sync.Shared.with_mutex(rt.inner) { st => format_logs_stream_frame_json(st.ui, after_opt, lim, inst) }
+            let _ = http.SseHub.subscribe(meta.conn_id, SSE_TOPIC_LOGS)
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "logs", id: "", data: move snap })
+            .Sse {
+                head: http.ResponseHead.sse(),
+                config: http.SseConfig { max_queue_bytes: 524_288u64, heartbeat_ms: 10_000u64, write_timeout_ms: 15_000u64 },
+                flight: http.FlightId.new(0u64),
+            }
+        }
+        ROUTE_MONITOR => {
+            if query_param(req, "id") is .Some(rid) {
+                let found = std.sync.Shared.with_mutex(rt.inner) { st => format_monitor_detail_json(st.ui, rid) }
+                match found {
+                    .Some(body) => .Reply(json_response(200u16, move body))
+                    .None => .Reply(json_response(404u16, format_error_json("not_found", "request not found")))
+                }
+            } else {
+                let body = std.sync.Shared.with_mutex(rt.inner) { st => format_monitor_list_json(st.ui) }
+                .Reply(json_response(200u16, move body))
+            }
+        }
+        ROUTE_MONITOR_CLEAR => {
+            let rem = std.sync.Shared.with_mutex(rt.inner) { mut st => ui_clear_monitor(mut st.ui) }
+            .Reply(json_response(200u16, "{\"remaining\":$rem}"))
+        }
+        ROUTE_PRICING => {
+            let res: Result<str, ApiError> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                try apply_pricing_json(mut st.ui, req.body_bytes())
+            }
+            match res {
+                .Ok(body) => {
+                    let info = basalt_blood.engine.Engine.info()
+                    publish_ui_updates(rt, info, true, .None)
+                    .Reply(json_response(200u16, move body))
+                }
+                .Err(err) => .Reply(api_error_response(err))
+            }
+        }
+        ROUTE_TOTALS_RESET => {
+            std.sync.Shared.with_mutex(rt.inner) { mut st => reset_ui_totals(mut st.ui, now_sec) }
+            let info = basalt_blood.engine.Engine.info()
+            publish_ui_updates(rt, info, true, .None)
+            .Reply(json_response(200u16, "{\"status\":\"reset\",\"previous\":null}"))
+        }
+        ROUTE_DOCS_SEARCH => {
+            .Reply(json_response(200u16, "{\"results\":[]}"))
+        }
+        ROUTE_DOCS_READ => {
+            .Reply(json_response(200u16, "{\"path\":\"\",\"content\":\"Documentation search is not bundled in standalone basalt-blood mode.\"}"))
+        }
+        ROUTE_SALTY_CONFIG => {
+            .Reply(json_response(200u16, "{\"config\":null,\"config_path\":null,\"command_line\":[],\"cards\":[]}"))
+        }
+        ROUTE_SALTY_PROPOSE => {
+            .Reply(json_response(200u16, "{\"paste\":\"no-file\",\"file\":\"\",\"op\":\"edit\",\"block\":\"command-line\",\"name\":\"\",\"changes\":[],\"notes\":[],\"add\":\"\"}"))
+        }
+        ROUTE_SALTY_SAVE | ROUTE_CONFIG_CHECK | ROUTE_CONFIG_MERGE | ROUTE_CONFIG_SAVE => {
+            .Reply(json_response(409u16, format_error_json("no_config_file", "basalt-blood was started without a config file")))
+        }
+        ROUTE_CONFIG_READ => {
+            .Reply(json_response(200u16, "{\"file\":\"\",\"why\":\"no-file\",\"restart\":false,\"keys\":{\"server\":[],\"engine\":[],\"entry\":[]}}"))
+        }
+        ROUTE_LOAD | ROUTE_LOAD_ROOT | ROUTE_LOAD_MODELS => {
+            .Reply(json_response(200u16, "{\"status\":\"loaded\"}"))
+        }
+        ROUTE_WAKE => {
+            .Reply(json_response(200u16, "{\"status\":\"awake\"}"))
+        }
+        ROUTE_UNLOAD | ROUTE_UNLOAD_ROOT | ROUTE_UNLOAD_MODELS | ROUTE_SLEEP => {
+            .Reply(json_response(501u16, format_error_json("unsupported", "unload and sleep are not supported in Phase 0 single-model mode")))
+        }
+        ROUTE_TRIM => {
+            let rep = basalt_blood.engine.Engine.trim() catch {
+                basalt_blood.engine.EngineError { message, .. } => {
+                    return .Reply(json_response(500u16, format_error_json("trim_error", message)))
+                }
+            }
+            let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let prev = st.ui.next_log_id
+                let _ = ring_push_log(mut st.ui, "srv", "info", "trim: freed ${rep.trimmed_mib} MiB, rss=${rep.rss_after_mib} MiB", now_ms)
+                prev
+            }
+            let info = basalt_blood.engine.Engine.info()
+            publish_ui_updates(rt, info, false, .Some(prev_log))
+            .Reply(json_response(200u16, format_trim_json(rep)))
+        }
+        ROUTE_INDEX | ROUTE_API_MONITOR_PAGE => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.web_dir.clone() }
+            .Reply(serve_static_file(StaticAssetSpec { web_dir: wd, rel_a: "index.html" }))
+        }
+        ROUTE_STATIC_WEB => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.web_dir.clone() }
+            let f = req.param(0u64) ?? ""
+            .Reply(serve_static_file(StaticAssetSpec { web_dir: wd, rel_a: f }))
+        }
+        ROUTE_STATIC_1 => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.web_dir.clone() }
+            let f = req.param(0u64) ?? ""
+            .Reply(serve_static_file(StaticAssetSpec { web_dir: wd, rel_a: f }))
+        }
+        ROUTE_STATIC_2 => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.web_dir.clone() }
+            let f = req.param(0u64) ?? ""
+            .Reply(serve_static_file(StaticAssetSpec { web_dir: wd, rel_a: "fonts", rel_b: f, cache_ctrl: "max-age=86400" }))
+        }
+        ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
+            let info = basalt_blood.engine.Engine.info()
+            let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+            let body_bytes: [u8] = req.body_bytes()
+            let raw_input_str = std.text.from_utf8_lossy(body_bytes)
+            let mon_tools_offered = extract_monitor_tools(body_bytes)
+            let parsed = match req.route_id {
+                ROUTE_CHAT => parse_openai_chat(body_bytes, info.model_id, fmt) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+                ROUTE_COMPLETIONS => parse_openai_completion(body_bytes, info.model_id) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+                _ => parse_anthropic_messages(body_bytes, info.model_id, fmt) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+            }
+            let path_lbl = route_path_label(req.route_id)
+            let api_lbl = api_kind_name(parsed.kind)
+            let rf_lbl = grammar_format_label(parsed.gen.grammar)
+            let prompt_est_raw: u32 = ((parsed.gen.prompt.len() + 3u64) / 4u64).to_u32()
+            let prompt_est: u32 = if prompt_est_raw == 0u32 { 1u32 } else { prompt_est_raw }
+
+            if !parsed.stream {
+                let (fid_num, req_id_str, m) = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    st.m.requests_total.inc()
+                    let id = st.next_flight_id
+                    st.next_flight_id += 1u64
+                    let id_str = match parsed.kind {
+                        .OpenAiChat => "chatcmpl-$id"
+                        .OpenAiCompletion => "cmpl-$id"
+                        .AnthropicMessages => "msg_$id"
+                    }
+                    ui_begin_request(mut st.ui, BeginReqInfo {
+                        req_id: id_str.clone(),
+                        path: path_lbl.clone(),
+                        api: api_lbl.clone(),
+                        model: parsed.model.clone(),
+                        stream: false,
+                        response_format: rf_lbl,
+                        raw_input: raw_input_str,
+                        tools: move mon_tools_offered,
+                        prompt_tokens: prompt_est,
+                        max_tokens: parsed.gen.sampling.max_tokens,
+                        now_ms,
+                        now_ns,
+                    })
+                    let ms = ServerMetrics {
+                        registry: st.m.registry.share(),
+                        requests_total: st.m.requests_total.share(),
+                        prompt_tokens_total: st.m.prompt_tokens_total.share(),
+                        completion_tokens_total: st.m.completion_tokens_total.share(),
+                        active_streams: st.m.active_streams.share(),
+                        ttft_seconds: st.m.ttft_seconds.share(),
+                    }
+                    (id, id_str, ms)
+                }
+                let model_name = parsed.model.clone()
+                let outcome = run_non_streaming(parsed, req_id_str.clone(), fid_num, now_sec, info.uses_control_marks, move m)
+                let end_ms = unix_now_ms()
+                let end_ns = std.perf.now_ns()
+                let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    let prev = st.ui.next_log_id
+                    ui_finish_request(mut st.ui, FinishReqInfo {
+                        req_id: req_id_str,
+                        path: path_lbl,
+                        api: api_lbl,
+                        model: model_name,
+                        http_status: outcome.http_status,
+                        finish_reason: outcome.finish_reason,
+                        error_msg: outcome.error_msg,
+                        prompt_tokens: outcome.prompt_tokens,
+                        reused_tokens: outcome.reused_tokens,
+                        completion_tokens: outcome.completion_tokens,
+                        prompt_ms: outcome.prompt_ms,
+                        decode_ms: outcome.decode_ms,
+                        started_ns: outcome.started_ns,
+                        first_token_ns: outcome.first_token_ns,
+                        got_first_token: outcome.got_first_token,
+                        expert_hits: outcome.expert_hits,
+                        expert_lookups: outcome.expert_lookups,
+                        expert_offloaded: outcome.expert_offloaded,
+                        expert_file_reads: outcome.expert_file_reads,
+                        drafts_offered: outcome.drafts_offered,
+                        drafts_accepted: outcome.drafts_accepted,
+                        draft_windows: outcome.draft_windows,
+                        output_text: outcome.output_text,
+                        reasoning_text: outcome.reasoning_text,
+                        response_json: outcome.response_json,
+                        tool_calls: move outcome.tool_calls,
+                        now_ms: end_ms,
+                        now_ns: end_ns,
+                    })
+                    prev
+                }
+                let info_after = basalt_blood.engine.Engine.info()
+                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                return .Reply(move outcome.resp)
+            }
+
+            // Streaming SSE via Outcome.Pull
+            let start_ns = std.perf.now_ns()
+            let eng_h = basalt_blood.engine.Engine.start(parsed.gen) catch {
+                basalt_blood.engine.EngineError { kind, message } => {
+                    let status: u16 = match kind {
+                        .Busy => 503u16
+                        .InvalidRequest => 400u16
+                        _ => 500u16
+                    }
+                    return .Reply(json_response(status, format_error_json("engine_error", message)))
+                }
+            }
+            let fid: u64 = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                st.m.requests_total.inc()
+                let id = st.next_flight_id
+                st.next_flight_id += 1u64
+                let id_str = match parsed.kind {
+                    .OpenAiChat => "chatcmpl-$id"
+                    .OpenAiCompletion => "cmpl-$id"
+                    .AnthropicMessages => "msg_$id"
+                }
+                ui_begin_request(mut st.ui, BeginReqInfo {
+                    req_id: id_str.clone(),
+                    path: path_lbl.clone(),
+                    api: api_lbl,
+                    model: parsed.model.clone(),
+                    stream: true,
+                    response_format: rf_lbl,
+                    raw_input: raw_input_str,
+                    tools: move mon_tools_offered,
+                    prompt_tokens: prompt_est,
+                    max_tokens: parsed.gen.sampling.max_tokens,
+                    now_ms,
+                    now_ns: start_ns,
+                })
+                let stream_parser = basalt_blood.chat.StreamOutputParser.new(basalt_blood.chat.ParserOpts {
+                    start_in_reasoning: parsed.start_in_reasoning,
+                    parse_tools: parsed.parse_tools,
+                    by_id: info.uses_control_marks,
+                })
+                if !parsed.forced_opening.is_empty() {
+                    stream_parser.seed_forced_opening(parsed.forced_opening)
+                }
+                let fl = ActiveFlight {
+                    request_id: meta.request_id,
+                    engine_handle: eng_h,
+                    sent_header: false,
+                    started_ns: start_ns,
+                    first_token_ns: 0u64,
+                    got_first_token: false,
+                    prompt_tokens_est: prompt_est,
+                    emit: StreamEmitState {
+                        flight_id: id,
+                        kind: parsed.kind,
+                        req_id_str: id_str,
+                        path: path_lbl,
+                        model: parsed.model,
+                        created: now_sec,
+                        include_usage: parsed.include_usage,
+                        tools: move parsed.tools,
+                        tool_index: 0u64,
+                        anth_block_idx: 0u64,
+                        anth_open_kind: .None,
+                        anth_used_tool: false,
+                    },
+                    parser: move stream_parser,
+                    mon_output: std.bytes.Bytes.with_capacity(256u64),
+                    mon_reasoning: std.bytes.Bytes.with_capacity(256u64),
+                    mon_tools: [],
+                }
+                st.flights.insert(id, move fl)
+                st.req_to_flight.insert(meta.request_id, id)
+                st.m.active_streams.inc()
+                id
+            }
+            publish_ui_updates(rt, info, true, .None)
+            let head = http.ResponseHead.sse()
+            .Pull { head: move head, flight: http.FlightId.new(fid) }
+        }
+        _ => .Reply(json_response(404u16, format_error_json("not_found", "route not found")))
+    }
+}
+
+priv fn handle_exchange_pull(
+    rt: ServerRuntime,
+    flight: http.FlightId,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs {
+    basalt_blood.engine.Engine,
+    http.SseHub,
+    std.sys.Clock,
+} {
+    let fid: u64 = flight.raw()
+    let fl_opt: Option<ActiveFlight> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        st.flights.remove(fid)
+    }
+    let .Some(fl) = fl_opt else {
+        return .Done
+    }
+    let ActiveFlight {
+        request_id,
+        engine_handle,
+        sent_header,
+        started_ns,
+        first_token_ns,
+        got_first_token,
+        prompt_tokens_est,
+        emit,
+        parser,
+        mon_output,
+        mon_reasoning,
+        mon_tools,
+    } = move fl
+
+    if !sent_header {
+        sent_header = true
+        match emit.kind {
+            .OpenAiChat => {
+                write_openai_chat_sse_delta(mut out, emit.req_id_str, emit.created, emit.model, true, b"", b"", b"")
+            }
+            .AnthropicMessages => {
+                write_anthropic_sse_start(mut out, emit.req_id_str, emit.model, prompt_tokens_est)
+            }
+            .OpenAiCompletion => ()
+        }
+    }
+
+    match basalt_blood.engine.Engine.next_step(engine_handle) {
+        .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, .. } => {
+            let now_ns = std.perf.now_ns()
+            let observe_ttft = !got_first_token
+            if observe_ttft {
+                got_first_token = true
+                first_token_ns = now_ns
+            }
+            if emit.kind is .OpenAiCompletion {
+                push_capped_bytes(mut mon_output, text)
+                write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, text, b"")
+            } else {
+                parser.feed(text) { ch, sl =>
+                    emit_parsed_channel_to_sse(mut emit, ch, sl, mut out, mut mon_output, mut mon_reasoning, mut mon_tools)
+                }
+            }
+            let rid_copy = emit.req_id_str.clone()
+            let updated = ActiveFlight {
+                request_id,
+                engine_handle,
+                sent_header,
+                started_ns,
+                first_token_ns,
+                got_first_token,
+                prompt_tokens_est,
+                emit,
+                parser,
+                mon_output,
+                mon_reasoning,
+                mon_tools,
+            }
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                if observe_ttft {
+                    let dt_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                    st.m.ttft_seconds.observe(dt_s)
+                }
+                ui_note_tokens(mut st.ui, rid_copy, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
+                st.flights.insert(fid, move updated)
+            }
+            .More
+        }
+        .Done {
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+            prompt_ms,
+            decode_ms,
+            reused_tokens,
+            expert_hits,
+            expert_lookups,
+            expert_offloaded,
+            expert_file_reads,
+            drafts_offered,
+            drafts_accepted,
+            draft_windows,
+        } => {
+            if !(emit.kind is .OpenAiCompletion) {
+                parser.finish { ch, sl =>
+                    emit_parsed_channel_to_sse(mut emit, ch, sl, mut out, mut mon_output, mut mon_reasoning, mut mon_tools)
+                }
+            }
+            let eff_fr: str = if emit.tool_index > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
+            match emit.kind {
+                .OpenAiChat => {
+                    write_openai_chat_sse_final_with_usage(
+                        mut out,
+                        emit.req_id_str,
+                        emit.created,
+                        emit.model,
+                        eff_fr,
+                        prompt_tokens,
+                        reused_tokens,
+                        completion_tokens,
+                        prompt_ms,
+                        decode_ms,
+                        emit.include_usage,
+                    )
+                }
+                .OpenAiCompletion => {
+                    write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, b"", finish_reason)
+                    out.push_bytes(b"data: [DONE]\n\n")
+                }
+                .AnthropicMessages => {
+                    if !(emit.anth_open_kind is .None) {
+                        write_anthropic_sse_block_stop(mut out, emit.anth_block_idx)
+                    }
+                    let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool)
+                    write_anthropic_sse_finish(mut out, stop_r, prompt_tokens, completion_tokens)
+                }
+            }
+            basalt_blood.engine.Engine.release(engine_handle)
+            let end_ms = unix_now_ms()
+            let end_ns = std.perf.now_ns()
+            let out_str = std.text.from_utf8_lossy(mon_output.view_of())
+            let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
+            let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let _ = st.req_to_flight.remove(request_id)
+                st.m.active_streams.dec()
+                st.m.prompt_tokens_total.add(prompt_tokens.to_u64())
+                st.m.completion_tokens_total.add(completion_tokens.to_u64())
+                let prev = st.ui.next_log_id
+                ui_finish_request(mut st.ui, FinishReqInfo {
+                    req_id: emit.req_id_str,
+                    path: emit.path,
+                    api: api_kind_name(emit.kind),
+                    model: emit.model,
+                    http_status: 200u16,
+                    finish_reason: eff_fr,
+                    error_msg: "",
+                    prompt_tokens,
+                    reused_tokens,
+                    completion_tokens,
+                    prompt_ms,
+                    decode_ms,
+                    started_ns,
+                    first_token_ns,
+                    got_first_token,
+                    expert_hits,
+                    expert_lookups,
+                    expert_offloaded,
+                    expert_file_reads,
+                    drafts_offered,
+                    drafts_accepted,
+                    draft_windows,
+                    output_text: out_str,
+                    reasoning_text: rea_str,
+                    response_json: "",
+                    tool_calls: move mon_tools,
+                    now_ms: end_ms,
+                    now_ns: end_ns,
+                })
+                prev
+            }
+            let info_after = basalt_blood.engine.Engine.info()
+            publish_ui_updates(rt, info_after, true, .Some(prev_log))
+            .Done
+        }
+        .Failed { message } => {
+            out.push_bytes(b"event: error\ndata: ")
+            out.push_str(format_error_json("engine_error", message))
+            out.push_bytes(b"\n\n")
+            basalt_blood.engine.Engine.release(engine_handle)
+            let end_ms = unix_now_ms()
+            let end_ns = std.perf.now_ns()
+            let out_str = std.text.from_utf8_lossy(mon_output.view_of())
+            let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
+            let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let _ = st.req_to_flight.remove(request_id)
+                st.m.active_streams.dec()
+                let prev = st.ui.next_log_id
+                ui_finish_request(mut st.ui, FinishReqInfo {
+                    req_id: emit.req_id_str,
+                    path: emit.path,
+                    api: api_kind_name(emit.kind),
+                    model: emit.model,
+                    http_status: 500u16,
+                    finish_reason: "error",
+                    error_msg: message,
+                    prompt_tokens: prompt_tokens_est,
+                    completion_tokens: 0u32,
+                    prompt_ms: 0.0,
+                    decode_ms: 0.0,
+                    started_ns,
+                    first_token_ns,
+                    got_first_token,
+                    expert_hits: 0i64,
+                    expert_lookups: 0i64,
+                    expert_offloaded: 0i64,
+                    expert_file_reads: 0i64,
+                    output_text: out_str,
+                    reasoning_text: rea_str,
+                    response_json: "",
+                    tool_calls: move mon_tools,
+                    now_ms: end_ms,
+                    now_ns: end_ns,
+                })
+                prev
+            }
+            let info_after = basalt_blood.engine.Engine.info()
+            publish_ui_updates(rt, info_after, true, .Some(prev_log))
+            .Done
+        }
+    }
+}
+
+priv fn handle_exchange_close(
+    rt: ServerRuntime,
+    meta: http.RequestMeta,
+) needs {
+    basalt_blood.engine.Engine,
+    http.SseHub,
+    std.sys.Clock,
+} {
+    http.SseHub.unsubscribe_all(meta.conn_id)
+    let abandoned: Option<ActiveFlight> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        if st.req_to_flight.remove(meta.request_id) is .Some(fid) {
+            st.m.active_streams.dec()
+            st.flights.remove(fid)
+        } else {
+            .None
+        }
+    }
+    if abandoned is .Some(fl) {
+        basalt_blood.engine.Engine.cancel(fl.engine_handle)
+        basalt_blood.engine.Engine.release(fl.engine_handle)
+        let end_ms = unix_now_ms()
+        let end_ns = std.perf.now_ns()
+        let out_str = std.text.from_utf8_lossy(fl.mon_output.view_of())
+        let rea_str = std.text.from_utf8_lossy(fl.mon_reasoning.view_of())
+        let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            let prev = st.ui.next_log_id
+            ui_finish_request(mut st.ui, FinishReqInfo {
+                req_id: fl.emit.req_id_str,
+                path: fl.emit.path,
+                api: api_kind_name(fl.emit.kind),
+                model: fl.emit.model,
+                http_status: 200u16,
+                finish_reason: "cancelled",
+                error_msg: "",
+                prompt_tokens: fl.prompt_tokens_est,
+                completion_tokens: 0u32,
+                prompt_ms: 0.0,
+                decode_ms: 0.0,
+                started_ns: fl.started_ns,
+                first_token_ns: fl.first_token_ns,
+                got_first_token: fl.got_first_token,
+                expert_hits: 0i64,
+                expert_lookups: 0i64,
+                expert_offloaded: 0i64,
+                expert_file_reads: 0i64,
+                output_text: out_str,
+                reasoning_text: rea_str,
+                response_json: "",
+                tool_calls: move fl.mon_tools,
+                now_ms: end_ms,
+                now_ns: end_ns,
+            })
+            prev
+        }
+        let info_after = basalt_blood.engine.Engine.info()
+        publish_ui_updates(rt, info_after, true, .Some(prev_log))
+    }
+}
+
+priv fn apply_common_headers(mut head: http.ResponseHead) {
+    let _: () = head.headers.set("Access-Control-Allow-Origin", "*") ?? ()
+    let _: () = head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS") ?? ()
+    let _: () = head.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version") ?? ()
+    let _: () = head.headers.set("X-Accel-Buffering", "no") ?? ()
+}
+
+/// Primary unified HTTP/1.1 + HTTP/2 + incremental SSE `http.Exchange` layer backed by a caller-owned
+/// `ServerRuntime` so `BasaltTicker` can sample hardware and publish live UI SSE updates concurrently.
+pub layer BasaltExchangeShared(move rt: ServerRuntime): http.Exchange needs {
+    basalt_blood.engine.Engine,
+    HwTelemetry,
+    http.SseHub,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let runtime: ServerRuntime = move rt
+    defer ServerRuntime.release(move runtime)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(runtime, meta, mut req)
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        apply_common_headers(mut head)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        handle_exchange_pull(runtime, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        handle_exchange_close(runtime, meta)
+    }
+}
+
+/// Periodic 1 Hz `http.Ticker` layer that samples hardware/GPU telemetry, updates the 60 s chart
+/// history ring, and pushes live `event: state` frames to connected Web UI clients via `http.SseHub`.
+pub layer BasaltTicker(move rt: ServerRuntime): http.Ticker needs {
+    basalt_blood.engine.Engine,
+    HwTelemetry,
+    http.SseHub,
+} {
+    let runtime: ServerRuntime = move rt
+    defer ServerRuntime.release(move runtime)
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let hw = HwTelemetry.sample()
+        let now_ns = std.perf.now_ns()
+        let has_subs = http.SseHub.subscriber_count(SSE_TOPIC_STATE) > 0u64
+        let info_opt: Option<basalt_blood.engine.ModelInfo> = if has_subs {
+            .Some(basalt_blood.engine.Engine.info())
+        } else {
+            .None
+        }
+        let frame_opt: Option<str> = std.sync.Shared.with_mutex(runtime.inner) { mut st =>
+            record_tick_sample(mut st.ui, move hw, now_ns)
+            match info_opt {
+                .Some(info) => .Some(format_ui_state_json(st.ui, info, now_ns))
+                .None => .None
+            }
+        }
+        if frame_opt is .Some(snap) {
+            let _ = http.SseHub.publish(SSE_TOPIC_STATE, http.SseFrame { event: "state", id: "", data: move snap })
+        }
+        .Continue
+    }
+}
+
+/// Self-contained `http.Exchange` layer (creates its own `ServerRuntime`; convenient for tests).
+pub layer BasaltExchange(web_dir: str): http.Exchange needs {
+    basalt_blood.engine.Engine,
+    HwTelemetry,
+    http.SseHub,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+} fails { std.sys.IoError } {
+    let runtime: ServerRuntime = ServerRuntime.new(web_dir)?
+    defer ServerRuntime.release(move runtime)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(runtime, meta, mut req)
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        apply_common_headers(mut head)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        handle_exchange_pull(runtime, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        handle_exchange_close(runtime, meta)
+    }
+}
+
+/// Companion `http.App` layer sharing the exact same non-streaming and loopback-buffered logic
+/// so `http.Call.Loopback` tests can exercise routes directly without sockets.
+pub layer BasaltApp(web_dir: str): http.App needs {
+    basalt_blood.engine.Engine,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let now_sec: u64 = unix_now_sec()
+        match req.route_id {
+            ROUTE_HEALTH | ROUTE_API_HEALTH => json_response(200u16, format_health_json(basalt_blood.engine.Engine.info()))
+            ROUTE_MODELS | ROUTE_MODELS_ALT => json_response(200u16, format_models_json(basalt_blood.engine.Engine.info(), now_sec))
+            ROUTE_PROPS => json_response(200u16, format_props_json(basalt_blood.engine.Engine.info()))
+            ROUTE_TRIM => {
+                let rep = basalt_blood.engine.Engine.trim() catch {
+                    basalt_blood.engine.EngineError { message, .. } => {
+                        return json_response(500u16, format_error_json("trim_error", message))
+                    }
+                }
+                json_response(200u16, format_trim_json(rep))
+            }
+            ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
+                let info = basalt_blood.engine.Engine.info()
+                let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+                let parsed = match req.route_id {
+                    ROUTE_CHAT => parse_openai_chat(req.body_bytes(), info.model_id, fmt) catch {
+                        err => return api_error_response(err)
+                    }
+                    ROUTE_COMPLETIONS => parse_openai_completion(req.body_bytes(), info.model_id) catch {
+                        err => return api_error_response(err)
+                    }
+                    _ => parse_anthropic_messages(req.body_bytes(), info.model_id, fmt) catch {
+                        err => return api_error_response(err)
+                    }
+                }
+                let m = init_metrics()
+                let id_str = match parsed.kind {
+                    .OpenAiChat => "chatcmpl-1"
+                    .OpenAiCompletion => "cmpl-1"
+                    .AnthropicMessages => "msg_1"
+                }
+                let out = run_non_streaming(parsed, id_str, 1u64, now_sec, info.uses_control_marks, move m)
+                out.resp
+            }
+            ROUTE_INDEX | ROUTE_API_MONITOR_PAGE => serve_static_file(StaticAssetSpec { web_dir: web_dir.clone(), rel_a: "index.html" })
+            ROUTE_STATIC_WEB => serve_static_file(StaticAssetSpec { web_dir: web_dir.clone(), rel_a: req.param(0u64) ?? "" })
+            ROUTE_STATIC_2 => serve_static_file(StaticAssetSpec { web_dir: web_dir.clone(), rel_a: "fonts", rel_b: req.param(0u64) ?? "", cache_ctrl: "max-age=86400" })
+            ROUTE_STATIC_1 => serve_static_file(StaticAssetSpec { web_dir: web_dir.clone(), rel_a: req.param(0u64) ?? "" })
+            _ => json_response(404u16, format_error_json("not_found", "route not found"))
+        }
+    }
+}

@@ -1,0 +1,27 @@
+namespace basalt_blood.ffi
+
+test "Basalt C-ABI POD struct sizes match basalt_capi.h byte-for-byte" {
+    assert std.mem.size_of<BasaltLoadOpts>() == 1816u64
+    assert std.mem.size_of<BasaltModelDesc>() == 416u64
+    assert std.mem.size_of<BasaltVramStats>() == 80u64
+    assert std.mem.size_of<BasaltSessionStats>() == 80u64
+    assert std.mem.size_of<BasaltSamplerParams>() == 128u64
+    assert std.mem.size_of<BasaltPrefillOpts>() == 24u64
+    assert std.mem.size_of<BasaltDecodeOut>() == 40u64
+    assert std.mem.size_of<BasaltLogprobRow>() == 528u64
+    assert std.mem.size_of<BasaltVocabMeta>() == 216u64
+    assert std.mem.size_of<BasaltVisionInfo>() == 32u64
+    assert std.mem.size_of<BasaltHwSampleRaw>() == 384u64
+}
+
+test "process RSS and hardware telemetry helper return valid Windows metrics" {
+    provide { BasaltDlSys } {
+        let rss = query_process_rss_bytes()
+        assert rss > 0u64
+        let raw = empty_hw_sample_raw()
+        let rc = BasaltDlSys.hw_sample(mut raw)
+        assert rc == 0i32
+        assert raw.ram_total > 0u64
+        assert raw.cpu_threads > 0u32
+    }
+}

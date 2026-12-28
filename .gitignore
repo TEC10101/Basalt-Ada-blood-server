@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.log
+*.tmp
+*.basalt
+/basalt_blood
+/basalt-blood

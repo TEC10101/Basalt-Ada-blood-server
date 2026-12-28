@@ -1,0 +1,931 @@
+namespace basalt_blood.server
+
+@derive(Copy, Eq, Show)
+pub enum ApiKind {
+    OpenAiChat
+    OpenAiCompletion
+    AnthropicMessages
+}
+
+pub struct ApiError {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+pub struct ParsedRequest {
+    pub kind: ApiKind
+    pub model: str
+    pub stream: bool
+    pub include_usage: bool
+    pub start_in_reasoning: bool
+    pub parse_tools: bool
+    pub tools: Vec<basalt_blood.chat.ToolDef>
+    pub forced_opening: str
+    pub gen: basalt_blood.engine.GenRequest
+}
+
+priv fn push_escaped_str_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    std.json.push_str_bytes(mut out, raw)
+}
+
+/// Formats an OpenAI-style JSON error object directly into `out`.
+pub fn format_error_json(status_code: str, message: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    b.push_str("{\"error\":{\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str(",\"type\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str(",\"code\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str("}}")
+    b.to_str() ?? "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\"}}"
+}
+
+/// Extracts string OR OpenAI/Anthropic array-of-text-parts content from a `std.json.Cursor`.
+priv fn extract_content_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => ""
+        .Str => c.as_str()?
+        .Array => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            let cur = c
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                if item.kind()? is .Object {
+                    let kind_s = item.str_or("type", "")?
+                    if kind_s == "text" || kind_s == "input_text" || kind_s.is_empty() {
+                        if item.opt_str("text")? is .Some(t) {
+                            out.push_str(t)
+                        }
+                    } else if kind_s == "tool_result" {
+                        if item.opt_field("content")? is .Some(inner) {
+                            out.push_str(extract_content_text(inner)?)
+                        }
+                    }
+                } else if item.kind()? is .Str {
+                    out.push_str(item.as_str()?)
+                }
+            }
+            out.to_str() ?? ""
+        }
+        _ => ""
+    }
+}
+
+priv fn parse_stop_list(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(sc) = c.opt_field(key)? else { return out }
+    match sc.kind()? {
+        .Str => {
+            let s = sc.as_str()?
+            if !s.is_empty() { out.push(s) }
+        }
+        .Array => {
+            let cur = sc
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                if item.kind()? is .Str {
+                    let s = item.as_str()?
+                    if !s.is_empty() { out.push(s) }
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_response_format(c: std.json.Cursor) -> basalt_blood.engine.GrammarSpec fails { std.json.Bad } {
+    let .Some(rf) = c.opt_field("response_format")? else { return .None }
+    if !(rf.kind()? is .Object) { return .None }
+    let rtype = rf.str_or("type", "")?
+    if rtype == "json_object" {
+        return .JsonObject
+    }
+    if rtype == "json_schema" {
+        if rf.opt_field("json_schema")? is .Some(js) {
+            if js.opt_field("schema")? is .Some(sc) {
+                let raw = sc.raw()?
+                let s = std.text.from_utf8_slice(raw) ?? "{\"type\":\"object\"}"
+                return .JsonSchema { schema_json: s }
+            }
+        }
+        return .JsonObject
+    }
+    .None
+}
+
+priv fn parse_openai_tools(c: std.json.Cursor) -> Vec<basalt_blood.chat.ToolDef> fails { std.json.Bad } {
+    let out: Vec<basalt_blood.chat.ToolDef> = []
+    let .Some(tc) = c.opt_field("tools")? else { return out }
+    if !(tc.kind()? is .Array) { return out }
+    let cur = tc
+    loop {
+        let .Some(item) = cur.next_elem()? else { break }
+        if !(item.kind()? is .Object) { continue }
+        let fn_cur = match item.opt_field("function")? {
+            .Some(f) => f
+            .None => item
+        }
+        if !(fn_cur.kind()? is .Object) { continue }
+        let .Some(name) = fn_cur.opt_str("name")? else { continue }
+        let desc = fn_cur.str_or("description", "")?
+        let params: str = match fn_cur.opt_field("parameters")? {
+            .Some(pc) => std.text.from_utf8_slice(pc.raw()?) ?? "{}"
+            .None => match fn_cur.opt_field("input_schema")? {
+                .Some(ic) => std.text.from_utf8_slice(ic.raw()?) ?? "{}"
+                .None => "{}"
+            }
+        }
+        out.push(basalt_blood.chat.ToolDef { name, description: desc, parameters_json: params })
+    }
+    out
+}
+
+priv fn parse_message_tool_calls(item: std.json.Cursor) -> Vec<basalt_blood.chat.HistoryToolCall> fails { std.json.Bad } {
+    let out: Vec<basalt_blood.chat.HistoryToolCall> = []
+    let .Some(tc_arr) = item.opt_field("tool_calls")? else { return out }
+    if !(tc_arr.kind()? is .Array) { return out }
+    let cur = tc_arr
+    loop {
+        let .Some(el) = cur.next_elem()? else { break }
+        if !(el.kind()? is .Object) { continue }
+        let cid = el.str_or("id", "")?
+        let fn_cur = match el.opt_field("function")? {
+            .Some(f) => if f.kind()? is .Object { f } else { el }
+            .None => el
+        }
+        let .Some(name) = fn_cur.opt_str("name")? else { continue }
+        if name.is_empty() { continue }
+        let args_str: str = match fn_cur.opt_field("arguments")? {
+            .Some(ac) => match ac.kind()? {
+                .Str => ac.as_str()?
+                .Object => std.text.from_utf8_slice(ac.raw()?) ?? "{}"
+                .Null => "{}"
+                _ => "{}"
+            }
+            .None => "{}"
+        }
+        out.push(basalt_blood.chat.HistoryToolCall { id: cid, name, arguments_json: args_str })
+    }
+    out
+}
+
+priv fn parse_tool_choice(root: std.json.Cursor) -> basalt_blood.chat.ToolChoice fails { std.json.Bad, ApiError } {
+    let .Some(tc) = root.opt_field("tool_choice")? else { return .Auto }
+    match tc.kind()? {
+        .Null => .Auto
+        .Str => {
+            let s = tc.as_str()?
+            if s == "auto" { return .Auto }
+            if s == "none" { return .None }
+            if s == "required" || s == "any" { return .Required }
+            fail ApiError {
+                status: 400u16,
+                code: "invalid_request_error",
+                message: "tool_choice: unsupported value '$s'; expected auto, none, required, or a named function",
+            }
+        }
+        .Object => {
+            let kind = tc.str_or("type", "")?
+            if kind == "auto" { return .Auto }
+            if kind == "none" { return .None }
+            if kind == "required" || kind == "any" { return .Required }
+            if kind == "function" || kind == "tool" || kind == "custom" {
+                let fn_name: Option<str> = match tc.opt_field("function")? {
+                    .Some(f) => if f.kind()? is .Object { f.opt_str("name")? } else { .None }
+                    .None => .None
+                }
+                let name = match fn_name {
+                    .Some(n) => n
+                    .None => tc.str_or("name", "")?
+                }
+                if name.is_empty() {
+                    fail ApiError {
+                        status: 400u16,
+                        code: "invalid_request_error",
+                        message: "tool_choice: named tool choice requires a non-empty function name",
+                    }
+                }
+                return .Named { name }
+            }
+            fail ApiError {
+                status: 400u16,
+                code: "invalid_request_error",
+                message: "tool_choice: unsupported object type '$kind'",
+            }
+        }
+        _ => fail ApiError {
+            status: 400u16,
+            code: "invalid_request_error",
+            message: "tool_choice: expected string or object",
+        }
+    }
+}
+
+priv fn validate_tool_choice(choice: basalt_blood.chat.ToolChoice, tools: [basalt_blood.chat.ToolDef]) fails { ApiError } {
+    match choice {
+        .Auto | .None => ()
+        .Required => {
+            if tools.len() == 0u64 {
+                fail ApiError {
+                    status: 400u16,
+                    code: "invalid_request_error",
+                    message: "tool_choice: 'required' requires at least one tool in 'tools'",
+                }
+            }
+        }
+        .Named { name } => {
+            let found = for t in tools {
+                if t.name == name { break true }
+            } else {
+                false
+            }
+            if !found {
+                fail ApiError {
+                    status: 400u16,
+                    code: "invalid_request_error",
+                    message: "tool_choice: tool '$name' is not declared in 'tools'",
+                }
+            }
+        }
+    }
+}
+
+priv fn clone_tools(tools: [basalt_blood.chat.ToolDef]) -> Vec<basalt_blood.chat.ToolDef> {
+    let out: Vec<basalt_blood.chat.ToolDef> = Vec.with_capacity<basalt_blood.chat.ToolDef>(tools.len())
+    for t in tools {
+        out.push(basalt_blood.chat.ToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn clamp_max_tokens(raw: i64, default_val: u32) -> u32 {
+    if raw <= 0i64 { return default_val }
+    if raw > 131_072i64 { return 131_072u32 }
+    raw.to_u32()
+}
+
+/// Parses OpenAI `POST /v1/chat/completions` JSON body trap-free using `std.json.Cursor`.
+pub fn parse_openai_chat(
+    body: [u8],
+    default_model: str,
+    chat_format: basalt_blood.chat.ChatFormat,
+) -> ParsedRequest fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        if root.opt_i64("n")? is .Some(n_val) {
+            if n_val != 1i64 {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "n: only 1 choice per request is supported" }
+            }
+        }
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let include_usage: bool = match root.opt_field("stream_options")? {
+            .Some(so) => if so.kind()? is .Object { so.bool_or("include_usage", false)? && stream } else { false }
+            .None => false
+        }
+
+        let .Some(mc) = root.opt_field("messages")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'messages'" }
+        }
+        if !(mc.kind()? is .Array) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must be an array" }
+        }
+        let msgs: Vec<basalt_blood.chat.ChatMessage> = []
+        let mcur = mc
+        loop {
+            let .Some(item) = mcur.next_elem()? else { break }
+            if !(item.kind()? is .Object) {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "each message must be an object" }
+            }
+            let role = item.str_or("role", "user")?
+            let content = match item.opt_field("content")? {
+                .Some(cc) => extract_content_text(cc)?
+                .None => ""
+            }
+            let name = item.str_or("name", "")?
+            let tc_id = item.str_or("tool_call_id", "")?
+            let reasoning = match item.opt_str("reasoning_content")? {
+                .Some(r) => r
+                .None => item.str_or("reasoning", "")?
+            }
+            let hist_tcs = parse_message_tool_calls(item)?
+            msgs.push(basalt_blood.chat.ChatMessage {
+                role,
+                content,
+                name,
+                tool_call_id: tc_id,
+                reasoning,
+                tool_calls: move hist_tcs,
+            })
+        }
+        if msgs.len() == 0u64 {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must not be empty" }
+        }
+
+        let raw_tools = parse_openai_tools(root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<basalt_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let has_tools = active_tools.len() > 0u64
+        let forced_op: str = basalt_blood.chat.forced_tool_opening(choice, active_tools)
+
+        let enable_thinking: Option<bool> = match root.opt_bool("enable_thinking")? {
+            .Some(v) => .Some(v)
+            .None => match root.opt_field("chat_template_kwargs")? {
+                .Some(ctk) => if ctk.kind()? is .Object {
+                    match ctk.opt_bool("thinking")? {
+                        .Some(tv) => .Some(tv)
+                        .None => ctk.opt_bool("enable_thinking")?
+                    }
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+        }
+        let reasoning_effort = root.str_or("reasoning_effort", "")?
+        let eff_qwen4 = basalt_blood.chat.qwen4_effective_effort(enable_thinking, reasoning_effort)
+        let thinking_on: bool = match chat_format {
+            .Qwen4 => eff_qwen4 != "off"
+            _ => match enable_thinking {
+                .Some(false) => false
+                .Some(true) => true
+                .None => reasoning_effort != "off" && reasoning_effort != "none" && reasoning_effort != "minimal"
+            }
+        }
+
+        let start_reasoning: bool = thinking_on && (chat_format is .Qwen4 | .ChatMl | .DeepSeek)
+        let prompt_forced: str = if !start_reasoning { forced_op.clone() } else { "" }
+        let after_think_forced: str = if start_reasoning { forced_op.clone() } else { "" }
+
+        let tools_for_parser = clone_tools(active_tools)
+        let prompt_buf = std.bytes.Bytes.with_capacity(512u64)
+        let segs = basalt_blood.chat.format_chat_segments(
+            msgs,
+            basalt_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking,
+                reasoning_effort,
+                add_generation_prompt: true,
+                tools: move active_tools,
+                forced_opening: prompt_forced.clone(),
+            },
+            mut prompt_buf,
+        )
+        let prompt = prompt_buf.to_str() ?? ""
+
+        let raw_max: i64 = root.opt_i64("max_completion_tokens")? ?? (root.opt_i64("max_tokens")? ?? 2048i64)
+        let sp = basalt_blood.engine.SamplingParams {
+            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
+            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
+            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
+            min_p: (root.opt_f64("min_p")? ?? 0.05).to_f32(),
+            repeat_penalty: (root.opt_f64("repeat_penalty")? ?? 1.0).to_f32(),
+            presence_penalty: (root.opt_f64("presence_penalty")? ?? 0.0).to_f32(),
+            frequency_penalty: (root.opt_f64("frequency_penalty")? ?? 0.0).to_f32(),
+            seed: root.opt_u64("seed")? ?? 0u64,
+            max_tokens: clamp_max_tokens(raw_max, 2048u32),
+        }
+        let grammar_spec = parse_response_format(root)?
+        let stop = parse_stop_list(root, "stop")?
+
+        ParsedRequest {
+            kind: .OpenAiChat,
+            model,
+            stream,
+            include_usage,
+            start_in_reasoning: start_reasoning,
+            parse_tools: has_tools,
+            tools: move tools_for_parser,
+            forced_opening: prompt_forced,
+            gen: basalt_blood.engine.GenRequest {
+                prompt,
+                prompt_segments: move segs,
+                sampling: sp,
+                grammar: grammar_spec,
+                stop,
+                enable_thinking: thinking_on,
+                forced_after_think: after_think_forced,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses OpenAI `POST /v1/completions` JSON body trap-free.
+pub fn parse_openai_completion(body: [u8], default_model: str) -> ParsedRequest fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let .Some(pc) = root.opt_field("prompt")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'prompt'" }
+        }
+        let prompt = extract_content_text(pc)?
+        let raw_max: i64 = root.opt_i64("max_tokens")? ?? 256i64
+        let sp = basalt_blood.engine.SamplingParams {
+            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
+            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
+            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
+            min_p: (root.opt_f64("min_p")? ?? 0.05).to_f32(),
+            repeat_penalty: (root.opt_f64("repeat_penalty")? ?? 1.0).to_f32(),
+            presence_penalty: (root.opt_f64("presence_penalty")? ?? 0.0).to_f32(),
+            frequency_penalty: (root.opt_f64("frequency_penalty")? ?? 0.0).to_f32(),
+            seed: root.opt_u64("seed")? ?? 0u64,
+            max_tokens: clamp_max_tokens(raw_max, 256u32),
+        }
+        let stop = parse_stop_list(root, "stop")?
+        ParsedRequest {
+            kind: .OpenAiCompletion,
+            model,
+            stream,
+            include_usage: false,
+            start_in_reasoning: false,
+            parse_tools: false,
+            tools: [],
+            forced_opening: "",
+            gen: basalt_blood.engine.GenRequest {
+                prompt,
+                sampling: sp,
+                grammar: .None,
+                stop,
+                enable_thinking: false,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses Anthropic `POST /v1/messages` JSON body trap-free.
+pub fn parse_anthropic_messages(
+    body: [u8],
+    default_model: str,
+    chat_format: basalt_blood.chat.ChatFormat,
+) -> ParsedRequest fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let msgs: Vec<basalt_blood.chat.ChatMessage> = []
+        if root.opt_field("system")? is .Some(sc) {
+            let sys_txt = extract_content_text(sc)?
+            if !sys_txt.is_empty() {
+                msgs.push(basalt_blood.chat.ChatMessage { role: "system", content: sys_txt })
+            }
+        }
+        let .Some(mc) = root.opt_field("messages")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'messages'" }
+        }
+        if !(mc.kind()? is .Array) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must be an array" }
+        }
+        let mcur = mc
+        loop {
+            let .Some(item) = mcur.next_elem()? else { break }
+            if !(item.kind()? is .Object) { continue }
+            let role = item.str_or("role", "user")?
+            let content = match item.opt_field("content")? {
+                .Some(cc) => extract_content_text(cc)?
+                .None => ""
+            }
+            msgs.push(basalt_blood.chat.ChatMessage { role, content })
+        }
+        if msgs.len() == 0u64 {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must not be empty" }
+        }
+        let raw_tools = parse_openai_tools(root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<basalt_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let has_tools = active_tools.len() > 0u64
+        let forced_op: str = basalt_blood.chat.forced_tool_opening(choice, active_tools)
+
+        let enable_thinking: Option<bool> = match root.opt_field("thinking")? {
+            .Some(tc) => {
+                if tc.kind()? is .Object {
+                    let tt = tc.str_or("type", "")?
+                    if tt == "enabled" { .Some(true) } else if tt == "disabled" { .Some(false) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .None => .Some(false)
+        }
+        let thinking_on: bool = match enable_thinking {
+            .Some(v) => v
+            .None => false
+        }
+        let start_reasoning: bool = thinking_on && (chat_format is .Qwen4 | .ChatMl | .DeepSeek)
+        let prompt_forced: str = if !start_reasoning { forced_op.clone() } else { "" }
+        let after_think_forced: str = if start_reasoning { forced_op.clone() } else { "" }
+        let tools_for_parser = clone_tools(active_tools)
+
+        let prompt_buf = std.bytes.Bytes.with_capacity(512u64)
+        let segs = basalt_blood.chat.format_chat_segments(
+            msgs,
+            basalt_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking,
+                reasoning_effort: if thinking_on { "high" } else { "off" },
+                add_generation_prompt: true,
+                tools: move active_tools,
+                forced_opening: prompt_forced.clone(),
+            },
+            mut prompt_buf,
+        )
+        let prompt = prompt_buf.to_str() ?? ""
+        let raw_max: i64 = root.opt_i64("max_tokens")? ?? 1024i64
+        let sp = basalt_blood.engine.SamplingParams {
+            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
+            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
+            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
+            min_p: 0.0f32,
+            repeat_penalty: 1.0f32,
+            presence_penalty: 0.0f32,
+            frequency_penalty: 0.0f32,
+            seed: 0u64,
+            max_tokens: clamp_max_tokens(raw_max, 1024u32),
+        }
+        let stop = parse_stop_list(root, "stop_sequences")?
+        ParsedRequest {
+            kind: .AnthropicMessages,
+            model,
+            stream,
+            include_usage: false,
+            start_in_reasoning: start_reasoning,
+            parse_tools: has_tools,
+            tools: move tools_for_parser,
+            forced_opening: prompt_forced,
+            gen: basalt_blood.engine.GenRequest {
+                prompt,
+                prompt_segments: move segs,
+                sampling: sp,
+                grammar: .None,
+                stop,
+                enable_thinking: thinking_on,
+                forced_after_think: after_think_forced,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Steady-State SSE & JSON Writers (direct into `Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Writes one OpenAI `chat.completion.chunk` SSE frame directly into `out` (zero heap allocs when pre-sized).
+pub fn write_openai_chat_sse_delta(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    include_role: bool,
+    content: [u8],
+    reasoning: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{")
+    let wrote: bool = false
+    if include_role {
+        out.push_bytes(b"\"role\":\"assistant\",\"content\":\"\"")
+        wrote = true
+    }
+    if reasoning.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"reasoning_content\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        wrote = true
+    }
+    if content.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"content\":")
+        push_escaped_str_bytes(mut out, content)
+    }
+    out.push_bytes(b"},\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_tool_call(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    call_idx: u64,
+    call_id: [u8],
+    name: [u8],
+    args_json: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"id\":")
+    push_escaped_str_bytes(mut out, call_id)
+    out.push_bytes(b",\"type\":\"function\",\"function\":{\"name\":")
+    push_escaped_str_bytes(mut out, name)
+    out.push_bytes(b",\"arguments\":")
+    push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_final_with_usage(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    finish_reason: [u8],
+    prompt_tokens: u32,
+    reused_tokens: u32,
+    completion_tokens: u32,
+    prompt_ms: f64,
+    decode_ms: f64,
+    include_usage_chunk: bool,
+) {
+    let pred_tps: f64 = if decode_ms > 0.0 { completion_tokens.to_f64() / (decode_ms / 1000.0) } else { 0.0 }
+    let prompt_tps: f64 = if prompt_ms > 0.0 { prompt_tokens.to_f64() / (prompt_ms / 1000.0) } else { 0.0 }
+    let cached_toks: u64 = if reused_tokens < prompt_tokens { reused_tokens.to_u64() } else { prompt_tokens.to_u64() }
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    push_escaped_str_bytes(mut out, finish_reason)
+    out.push_bytes(b"}]")
+    if !include_usage_chunk {
+        out.push_bytes(b",\"usage\":{\"prompt_tokens\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"completion_tokens\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"total_tokens\":")
+        out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+        out.push_bytes(b",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}},\"timings\":{\"prompt_n\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"prompt_ms\":")
+        push_f64_1(mut out, prompt_ms)
+        out.push_bytes(b",\"prompt_per_second\":")
+        push_f64_1(mut out, prompt_tps)
+        out.push_bytes(b",\"predicted_n\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"predicted_ms\":")
+        push_f64_1(mut out, decode_ms)
+        out.push_bytes(b",\"predicted_per_second\":")
+        push_f64_1(mut out, pred_tps)
+        out.push_bytes(b",\"cache_n\":")
+        out.push_u64(cached_toks)
+        out.push_byte('}')
+    }
+    out.push_bytes(b"}\n\n")
+    if include_usage_chunk {
+        out.push_bytes(b"data: {\"id\":")
+        push_escaped_str_bytes(mut out, id)
+        out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+        out.push_u64(created)
+        out.push_bytes(b",\"model\":")
+        push_escaped_str_bytes(mut out, model)
+        out.push_bytes(b",\"choices\":[],\"usage\":{\"prompt_tokens\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"completion_tokens\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"total_tokens\":")
+        out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+        out.push_bytes(b",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}},\"timings\":{\"prompt_n\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"prompt_ms\":")
+        push_f64_1(mut out, prompt_ms)
+        out.push_bytes(b",\"prompt_per_second\":")
+        push_f64_1(mut out, prompt_tps)
+        out.push_bytes(b",\"predicted_n\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"predicted_ms\":")
+        push_f64_1(mut out, decode_ms)
+        out.push_bytes(b",\"predicted_per_second\":")
+        push_f64_1(mut out, pred_tps)
+        out.push_bytes(b",\"cache_n\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}}\n\n")
+    }
+    out.push_bytes(b"data: [DONE]\n\n")
+}
+
+pub fn write_openai_completion_sse(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    text: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"text_completion\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"text\":")
+    push_escaped_str_bytes(mut out, text)
+    out.push_bytes(b",\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
+pub fn write_anthropic_sse_start(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    model: [u8],
+    input_tokens: u32,
+) {
+    out.push_bytes(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(input_tokens.to_u64())
+    out.push_bytes(b",\"output_tokens\":0}}}\n\n")
+}
+
+pub fn write_anthropic_sse_block_start(
+    mut out: std.bytes.Bytes,
+    idx: u64,
+    kind: [u8],
+    tool_id: [u8],
+    tool_name: [u8],
+) {
+    out.push_bytes(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+    out.push_u64(idx)
+    out.push_bytes(b",\"content_block\":")
+    if kind.eq(b"thinking") {
+        out.push_bytes(b"{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}")
+    } else if kind.eq(b"tool_use") {
+        out.push_bytes(b"{\"type\":\"tool_use\",\"id\":")
+        push_escaped_str_bytes(mut out, tool_id)
+        out.push_bytes(b",\"name\":")
+        push_escaped_str_bytes(mut out, tool_name)
+        out.push_bytes(b",\"input\":{}}")
+    } else {
+        out.push_bytes(b"{\"type\":\"text\",\"text\":\"\"}")
+    }
+    out.push_bytes(b"}\n\n")
+}
+
+pub fn write_anthropic_sse_delta(
+    mut out: std.bytes.Bytes,
+    idx: u64,
+    delta_type: [u8],
+    field_name: [u8],
+    payload: [u8],
+) {
+    out.push_bytes(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(idx)
+    out.push_bytes(b",\"delta\":{\"type\":")
+    push_escaped_str_bytes(mut out, delta_type)
+    out.push_byte(',')
+    push_escaped_str_bytes(mut out, field_name)
+    out.push_byte(':')
+    push_escaped_str_bytes(mut out, payload)
+    out.push_bytes(b"}}\n\n")
+}
+
+pub fn write_anthropic_sse_block_stop(mut out: std.bytes.Bytes, idx: u64) {
+    out.push_bytes(b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+    out.push_u64(idx)
+    out.push_bytes(b"}\n\n")
+}
+
+pub fn write_anthropic_sse_finish(
+    mut out: std.bytes.Bytes,
+    stop_reason: [u8],
+    input_tokens: u32,
+    output_tokens: u32,
+) {
+    out.push_bytes(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+    push_escaped_str_bytes(mut out, stop_reason)
+    out.push_bytes(b",\"stop_sequence\":null},\"usage\":{\"input_tokens\":")
+    out.push_u64(input_tokens.to_u64())
+    out.push_bytes(b",\"output_tokens\":")
+    out.push_u64(output_tokens.to_u64())
+    out.push_bytes(b"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+pub fn format_health_json(info: basalt_blood.engine.ModelInfo) -> str {
+    let b = std.bytes.Bytes.with_capacity(320u64)
+    b.push_str("{\"status\":")
+    if info.loaded { b.push_str("\"ok\"") } else { b.push_str("\"loading\"") }
+    b.push_str(",\"service\":\"basalt\",\"loaded\":")
+    if info.loaded { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"loading\":false,\"images\":false,\"api_key\":false,\"percent\":null,\"swap\":null,\"model\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"arch\":")
+    std.json.push_str(mut b, info.arch)
+    b.push_str(",\"backend\":")
+    std.json.push_str(mut b, info.backend_name)
+    b.push_str(",\"max_context\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"context_length\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"vram_used_mib\":")
+    b.push_u64(info.vram_used_mib)
+    b.push_str(",\"vram_total_mib\":")
+    b.push_u64(info.vram_total_mib)
+    b.push_str(",\"rss_mib\":")
+    b.push_u64(info.ram_used_mib)
+    b.push_byte('}')
+    b.to_str() ?? "{\"status\":\"ok\"}"
+}
+
+priv fn push_model_entry_json(mut b: std.bytes.Bytes, info: basalt_blood.engine.ModelInfo, created: u64) {
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"object\":\"model\",\"created\":")
+    b.push_u64(created)
+    b.push_str(",\"owned_by\":\"basalt-blood\",\"source\":\"preset\",\"status\":{\"value\":")
+    if info.loaded { b.push_str("\"loaded\"") } else { b.push_str("\"unloaded\"") }
+    b.push_str("},\"asleep\":false,\"context_length\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},\"basalt\":{\"gpus\":1,\"gpu_ids\":[0],\"kv\":")
+    std.json.push_str(mut b, info.kv_format)
+    b.push_str(",\"slots\":1},\"meta\":{\"arch\":")
+    std.json.push_str(mut b, info.arch)
+    b.push_str(",\"n_ctx\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"context_length\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"n_layers\":")
+    b.push_u64(info.n_layers)
+    b.push_str(",\"n_vocab\":")
+    b.push_u64(info.n_vocab)
+    b.push_str("}}")
+}
+
+pub fn format_models_json(info: basalt_blood.engine.ModelInfo, created: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"object\":\"list\",\"data\":[")
+    push_model_entry_json(mut b, info, created)
+    b.push_str("],\"models\":[")
+    push_model_entry_json(mut b, info, created)
+    b.push_str("]}")
+    b.to_str() ?? "{\"object\":\"list\",\"data\":[],\"models\":[]}"
+}
+
+pub fn format_trim_json(r: basalt_blood.engine.TrimReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("{\"ok\":true,\"trimmed_mib\":")
+    b.push_u64(r.trimmed_mib)
+    b.push_str(",\"rss_after_mib\":")
+    b.push_u64(r.rss_after_mib)
+    b.push_byte('}')
+    b.to_str() ?? "{\"ok\":true}"
+}

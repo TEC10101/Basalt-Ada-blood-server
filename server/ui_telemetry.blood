@@ -1,0 +1,1629 @@
+namespace basalt_blood.server
+
+priv const UI_BUILD_VERSION: str = "0.11.0-blood"
+priv const UI_BUILD_COMMIT: str = "phase0"
+priv const MAX_LOG_ENTRIES: u64 = 400u64
+priv const MAX_RECENT_REQS: u64 = 100u64
+priv const MAX_MONITOR_RECS: u64 = 100u64
+priv const MAX_HIST_SAMPLES: u64 = 60u64
+priv const MONITOR_TEXT_CAP: u64 = 65_536u64
+priv const BEST_MIN_OUT: u32 = 16u32
+priv const BEST_MIN_READ: u32 = 512u32
+
+// ---------------------------------------------------------------------------
+// Trap-Free Fixed-Decimal Float Formatting for JSON
+// ---------------------------------------------------------------------------
+
+priv fn push_f64_1(mut out: std.bytes.Bytes, v: f64) {
+    if !(v == v) || v > 1_000_000_000_000.0 || v < -1_000_000_000_000.0 {
+        out.push_str("0.0")
+        return
+    }
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled: u64 = (a * 10.0 + 0.5).to_u64()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    out.push_u64(scaled / 10u64)
+    out.push_byte('.')
+    out.push_u64(scaled % 10u64)
+}
+
+priv fn push_f64_2(mut out: std.bytes.Bytes, v: f64) {
+    if !(v == v) || v > 100_000_000_000.0 || v < -100_000_000_000.0 {
+        out.push_str("0.00")
+        return
+    }
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled: u64 = (a * 100.0 + 0.5).to_u64()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    out.push_u64(scaled / 100u64)
+    out.push_byte('.')
+    let frac: u64 = scaled % 100u64
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn push_f64_3(mut out: std.bytes.Bytes, v: f64) {
+    if !(v == v) || v > 10_000_000_000.0 || v < -10_000_000_000.0 {
+        out.push_str("0.000")
+        return
+    }
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    let scaled: u64 = (a * 1000.0 + 0.5).to_u64()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    out.push_u64(scaled / 1000u64)
+    out.push_byte('.')
+    let frac: u64 = scaled % 1000u64
+    if frac < 100u64 { out.push_byte('0') }
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn push_opt_f64_2(mut out: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => push_f64_2(mut out, x)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn truncate_utf8_capped(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let tail: view str = s[0u64..cut]
+    (tail.to_owned(), true)
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Telemetry Service (`HwTelemetry.None` default, `HwTelemetry.Live` NVML + OS)
+// ---------------------------------------------------------------------------
+
+pub struct HwSample {
+    pub gpu_ok: bool = false
+    pub gpu_index: u32 = 0u32
+    pub gpu_util: u32 = 0u32
+    pub gpu_temp: u32 = 0u32
+    pub gpu_power_w: f64 = 0.0
+    pub gpu_power_lim_w: f64 = 0.0
+    pub gpu_sm_clock: u32 = 0u32
+    pub gpu_mem_clock: u32 = 0u32
+    pub pcie_gen: u32 = 0u32
+    pub pcie_gen_max: u32 = 0u32
+    pub pcie_width: u32 = 0u32
+    pub pcie_rx_mb: f64 = 0.0
+    pub pcie_tx_mb: f64 = 0.0
+    pub cuda_ver: str = ""
+    pub gpu_mem_used: u64 = 0u64
+    pub gpu_mem_total: u64 = 0u64
+    pub ram_used: u64 = 0u64
+    pub ram_total: u64 = 0u64
+    pub cpu_pct: f64 = 0.0
+    pub cpu_threads: u32 = 0u32
+    pub gpu_name: str = ""
+    pub gpu_bus: str = ""
+    pub driver_ver: str = ""
+    pub cpu_name: str = ""
+}
+
+pub service HwTelemetry default HwTelemetry.None {
+    fn sample() -> HwSample
+}
+
+pub layer HwTelemetry.None: HwTelemetry {
+    fn sample() -> HwSample {
+        HwSample {}
+    }
+}
+
+priv fn cbuf_to_str(buf: [u8]) -> str {
+    let end: u64 = buf.find_byte(0u64, buf.len(), 0u8)
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+priv fn format_cuda_raw(raw: u32) -> str {
+    if raw == 0u32 { return "" }
+    let maj: u32 = raw / 1000u32
+    let min: u32 = (raw % 1000u32) / 10u32
+    "$maj.$min"
+}
+
+pub layer HwTelemetry.Live: HwTelemetry needs { basalt_blood.ffi.BasaltDlSys } {
+    fn sample() -> HwSample {
+        let raw = basalt_blood.ffi.empty_hw_sample_raw()
+        let rc = basalt_blood.ffi.BasaltDlSys.hw_sample(mut raw)
+        if rc != 0i32 {
+            return HwSample {}
+        }
+        HwSample {
+            gpu_ok: raw.gpu_ok != 0u32,
+            gpu_index: raw.gpu_index,
+            gpu_util: raw.gpu_util,
+            gpu_temp: raw.gpu_temp,
+            gpu_power_w: raw.gpu_power_mw.to_f64() / 1000.0,
+            gpu_power_lim_w: raw.gpu_power_lim_mw.to_f64() / 1000.0,
+            gpu_sm_clock: raw.gpu_sm_clock,
+            gpu_mem_clock: raw.gpu_mem_clock,
+            pcie_gen: raw.pcie_gen,
+            pcie_gen_max: raw.pcie_gen_max,
+            pcie_width: raw.pcie_width,
+            pcie_rx_mb: raw.pcie_rx_kb.to_f64() / 1024.0,
+            pcie_tx_mb: raw.pcie_tx_kb.to_f64() / 1024.0,
+            cuda_ver: format_cuda_raw(raw.cuda_ver_raw),
+            gpu_mem_used: raw.gpu_mem_used,
+            gpu_mem_total: raw.gpu_mem_total,
+            ram_used: raw.ram_used,
+            ram_total: raw.ram_total,
+            cpu_pct: raw.cpu_pct_x10.to_f64() / 10.0,
+            cpu_threads: raw.cpu_threads,
+            gpu_name: cbuf_to_str(raw.gpu_name),
+            gpu_bus: cbuf_to_str(raw.gpu_bus),
+            driver_ver: cbuf_to_str(raw.driver_ver),
+            cpu_name: cbuf_to_str(raw.cpu_name),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI State Records: Logs, History, Totals, Recent Requests, API Monitor
+// ---------------------------------------------------------------------------
+
+priv struct LogEntry {
+    id: u64
+    t_ms: u64
+    src: str
+    lvl: str
+    msg: str
+}
+
+@derive(Copy)
+priv struct HistPoint {
+    tok_s: f64
+    prefill_tok_s: f64
+    gpu_util: f64
+    gpu_power: f64
+    gpu_temp: f64
+    gpu_mem_used: u64
+}
+
+priv struct BestDecode {
+    tok_s: f64
+    id: str
+    time_sec: u64
+    output_tokens: u32
+}
+
+priv struct BestPrefill {
+    tok_s: f64
+    id: str
+    time_sec: u64
+    read_tokens: u32
+}
+
+priv struct CompletedReq {
+    id: str
+    time_sec: u64
+    model: str
+    path: str
+    api: str
+    prompt_tokens: u32
+    reused: u32
+    output_tokens: u32
+    prompt_ms: f64
+    decode_ms: f64
+    duration_s: f64
+    ttft_s: f64
+    decode_tok_s: f64
+    finish: str
+    has_hit_rate: bool
+    hit_rate: f64
+    has_pcie_share: bool
+    pcie_share: f64
+    has_ssd_share: bool
+    ssd_share: f64
+}
+
+priv struct MonitorToolCall {
+    id: str
+    name: str
+    arguments: str
+}
+
+priv struct MonitorToolInfo {
+    name: str
+    description: str
+}
+
+priv struct MonitorRecord {
+    id: str
+    path: str
+    model: str
+    started_at_ms: u64
+    finished_at_ms: u64
+    is_finished: bool
+    state: str
+    stream: bool
+    response_format: str
+    input: str
+    input_truncated: bool
+    output: str
+    output_truncated: bool
+    reasoning: str
+    reasoning_truncated: bool
+    response: str
+    response_truncated: bool
+    http_status: u16
+    error_msg: str
+    prompt_tokens: u32
+    completion_tokens: u32
+    prompt_ms: f64
+    decode_ms: f64
+    decode_tok_s: f64
+    wallclock_s: f64
+    first_token_s: f64
+    has_first_token: bool
+    tools: Vec<MonitorToolInfo>
+    tool_calls: Vec<MonitorToolCall>
+}
+
+priv struct LiveReqView {
+    id: str
+    path: str
+    api: str
+    model: str
+    started_sec: u64
+    started_ns: u64
+    first_token_ns: u64
+    got_first_token: bool
+    prompt_tokens: u32
+    generated: u32
+    max_tokens: u32
+    prompt_ms: f64
+    prefill_tok_s: f64
+    draft_len: u32 = 1u32
+    drafts_offered: u64 = 0u64
+    drafts_accepted: u64 = 0u64
+}
+
+priv struct UiTotals {
+    since_sec: u64
+    requests: u64
+    prompt: u64
+    reused: u64
+    written: u64
+    prompt_ms: f64
+    decode_ms: f64
+    cost_input_per_million: Option<f64>
+    cost_output_per_million: Option<f64>
+    cost_cache_write_per_million: Option<f64>
+    cost_cache_hit_per_million: Option<f64>
+}
+
+priv struct UiTelemetryState {
+    started_sec: u64
+    instance_id: str
+    next_log_id: u64
+    logs: Vec<LogEntry>
+    logs_head: u64
+    recent: Vec<CompletedReq>
+    recent_head: u64
+    monitor: Vec<MonitorRecord>
+    monitor_head: u64
+    hist: Vec<HistPoint>
+    hist_head: u64
+    best_decode: Option<BestDecode>
+    best_prefill: Option<BestPrefill>
+    totals: UiTotals
+    hw_last: HwSample
+    hw_sampled: bool
+    live_req: Option<LiveReqView>
+    last_slot_ctx_used: u64
+    last_timings_valid: bool
+    last_prompt_tokens: u32
+    last_completion_tokens: u32
+    last_prompt_ms: f64
+    last_decode_ms: f64
+    last_decode_tok_s: f64
+    last_request_at_sec: u64
+}
+
+priv fn init_ui_telemetry(now_sec: u64) -> UiTelemetryState {
+    UiTelemetryState {
+        started_sec: now_sec,
+        instance_id: "basalt-blood-$now_sec",
+        next_log_id: 0u64,
+        logs: Vec.with_capacity<LogEntry>(64u64),
+        logs_head: 0u64,
+        recent: Vec.with_capacity<CompletedReq>(32u64),
+        recent_head: 0u64,
+        monitor: Vec.with_capacity<MonitorRecord>(32u64),
+        monitor_head: 0u64,
+        hist: Vec.with_capacity<HistPoint>(MAX_HIST_SAMPLES),
+        hist_head: 0u64,
+        best_decode: .None,
+        best_prefill: .None,
+        totals: UiTotals {
+            since_sec: now_sec,
+            requests: 0u64,
+            prompt: 0u64,
+            reused: 0u64,
+            written: 0u64,
+            prompt_ms: 0.0,
+            decode_ms: 0.0,
+            cost_input_per_million: .None,
+            cost_output_per_million: .None,
+            cost_cache_write_per_million: .None,
+            cost_cache_hit_per_million: .None,
+        },
+        hw_last: HwSample {},
+        hw_sampled: false,
+        live_req: .None,
+        last_slot_ctx_used: 0u64,
+        last_timings_valid: false,
+        last_prompt_tokens: 0u32,
+        last_completion_tokens: 0u32,
+        last_prompt_ms: 0.0,
+        last_decode_ms: 0.0,
+        last_decode_tok_s: 0.0,
+        last_request_at_sec: 0u64,
+    }
+}
+
+priv fn ring_push_log(mut ui: UiTelemetryState, src: str, lvl: str, msg: str, now_ms: u64) -> u64 {
+    ui.next_log_id += 1u64
+    let id = ui.next_log_id
+    let entry = LogEntry {
+        id,
+        t_ms: now_ms,
+        src: src.clone(),
+        lvl: lvl.clone(),
+        msg: msg.clone(),
+    }
+    if ui.logs.len() < MAX_LOG_ENTRIES {
+        ui.logs.push(move entry)
+    } else {
+        let idx = ui.logs_head % MAX_LOG_ENTRIES
+        let _ = std.mem.replace(mut ui.logs[idx], move entry)
+        ui.logs_head = (idx + 1u64) % MAX_LOG_ENTRIES
+    }
+    id
+}
+
+priv fn ring_push_recent(mut ui: UiTelemetryState, move r: CompletedReq) {
+    if ui.recent.len() < MAX_RECENT_REQS {
+        ui.recent.push(move r)
+    } else {
+        let idx = ui.recent_head % MAX_RECENT_REQS
+        let _ = std.mem.replace(mut ui.recent[idx], move r)
+        ui.recent_head = (idx + 1u64) % MAX_RECENT_REQS
+    }
+}
+
+priv fn ring_push_monitor(mut ui: UiTelemetryState, move r: MonitorRecord) {
+    if ui.monitor.len() < MAX_MONITOR_RECS {
+        ui.monitor.push(move r)
+    } else {
+        let idx = ui.monitor_head % MAX_MONITOR_RECS
+        let _ = std.mem.replace(mut ui.monitor[idx], move r)
+        ui.monitor_head = (idx + 1u64) % MAX_MONITOR_RECS
+    }
+}
+
+priv fn ring_push_hist(mut ui: UiTelemetryState, pt: HistPoint) {
+    if ui.hist.len() < MAX_HIST_SAMPLES {
+        ui.hist.push(pt)
+    } else {
+        let idx = ui.hist_head % MAX_HIST_SAMPLES
+        ui.hist[idx] = pt
+        ui.hist_head = (idx + 1u64) % MAX_HIST_SAMPLES
+    }
+}
+
+/// Computes current live decode tok/s for an active request (0.0 if idle or still reading prompt).
+priv fn live_decode_tok_s(lv: LiveReqView, now_ns: u64) -> f64 {
+    if !lv.got_first_token || lv.generated == 0u32 { return 0.0 }
+    let dt_ns: u64 = if now_ns > lv.first_token_ns { now_ns - lv.first_token_ns } else { 0u64 }
+    let dt_s: f64 = dt_ns.to_f64() / 1_000_000_000.0
+    let span: f64 = if dt_s < 0.05 { 0.05 } else { dt_s }
+    lv.generated.to_f64() / span
+}
+
+/// Records one 1 Hz hardware + speed sample into the 60 s history ring.
+priv fn record_tick_sample(mut ui: UiTelemetryState, move hw: HwSample, now_ns: u64) {
+    let tok_s: f64 = match ui.live_req {
+        .Some(lv) => live_decode_tok_s(lv, now_ns)
+        .None => 0.0
+    }
+    let pre_s: f64 = match ui.live_req {
+        .Some(lv) => if !lv.got_first_token { lv.prefill_tok_s } else { 0.0 }
+        .None => 0.0
+    }
+    let pt = HistPoint {
+        tok_s,
+        prefill_tok_s: pre_s,
+        gpu_util: hw.gpu_util.to_f64(),
+        gpu_power: hw.gpu_power_w,
+        gpu_temp: hw.gpu_temp.to_f64(),
+        gpu_mem_used: hw.gpu_mem_used,
+    }
+    ui.hw_last = move hw
+    ui.hw_sampled = true
+    ring_push_hist(mut ui, pt)
+}
+
+priv struct BeginReqInfo {
+    req_id: str
+    path: str
+    api: str
+    model: str
+    stream: bool
+    response_format: str
+    raw_input: str
+    tools: Vec<MonitorToolInfo>
+    prompt_tokens: u32
+    max_tokens: u32
+    now_ms: u64
+    now_ns: u64
+}
+
+/// Starts tracking a new inference request in both `live_req` and the API monitor ring.
+priv fn ui_begin_request(mut ui: UiTelemetryState, move info: BeginReqInfo) {
+    let BeginReqInfo {
+        req_id,
+        path,
+        api,
+        model,
+        stream,
+        response_format,
+        raw_input,
+        tools,
+        prompt_tokens,
+        max_tokens,
+        now_ms,
+        now_ns,
+    } = move info
+    let (in_txt, in_cut) = truncate_utf8_capped(raw_input, MONITOR_TEXT_CAP)
+    let now_sec: u64 = now_ms / 1000u64
+    ui.live_req = .Some(LiveReqView {
+        id: req_id.clone(),
+        path: path.clone(),
+        api: api.clone(),
+        model: model.clone(),
+        started_sec: now_sec,
+        started_ns: now_ns,
+        first_token_ns: 0u64,
+        got_first_token: false,
+        prompt_tokens,
+        generated: 0u32,
+        max_tokens,
+        prompt_ms: 0.0,
+        prefill_tok_s: 0.0,
+    })
+    ring_push_monitor(mut ui, MonitorRecord {
+        id: req_id,
+        path,
+        model,
+        started_at_ms: now_ms,
+        finished_at_ms: 0u64,
+        is_finished: false,
+        state: "queued",
+        stream,
+        response_format,
+        input: in_txt,
+        input_truncated: in_cut,
+        output: "",
+        output_truncated: false,
+        reasoning: "",
+        reasoning_truncated: false,
+        response: "",
+        response_truncated: false,
+        http_status: 0u16,
+        error_msg: "",
+        prompt_tokens,
+        completion_tokens: 0u32,
+        prompt_ms: 0.0,
+        decode_ms: 0.0,
+        decode_tok_s: 0.0,
+        wallclock_s: 0.0,
+        first_token_s: 0.0,
+        has_first_token: false,
+        tools: move tools,
+        tool_calls: [],
+    })
+}
+
+/// Updates `live_req` and the matching monitor record on each verified window (lightweight).
+priv fn ui_note_tokens(
+    mut ui: UiTelemetryState,
+    req_id: str,
+    now_ns: u64,
+    token_count: u32,
+    draft_len: u32,
+    drafts_offered: u64,
+    drafts_accepted: u64,
+) {
+    if ui.live_req is .Some(lv) && lv.id == req_id {
+        let first = !lv.got_first_token
+        let ft_ns = if first { now_ns } else { lv.first_token_ns }
+        let gen_next = lv.generated + token_count
+        let updated = LiveReqView {
+            id: lv.id.clone(),
+            path: lv.path.clone(),
+            api: lv.api.clone(),
+            model: lv.model.clone(),
+            started_sec: lv.started_sec,
+            started_ns: lv.started_ns,
+            first_token_ns: ft_ns,
+            got_first_token: true,
+            prompt_tokens: lv.prompt_tokens,
+            generated: gen_next,
+            max_tokens: lv.max_tokens,
+            prompt_ms: lv.prompt_ms,
+            prefill_tok_s: lv.prefill_tok_s,
+            draft_len,
+            drafts_offered,
+            drafts_accepted,
+        }
+        let started_ns = lv.started_ns
+        ui.live_req = .Some(move updated)
+        if first {
+            let ttft_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+            for i in 0u64..ui.monitor.len() {
+                if ui.monitor[i].id == req_id {
+                    ui.monitor[i].state = "generating"
+                    ui.monitor[i].first_token_s = ttft_s
+                    ui.monitor[i].has_first_token = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv struct FinishReqInfo {
+    req_id: str
+    path: str
+    api: str
+    model: str
+    http_status: u16
+    finish_reason: str
+    error_msg: str
+    prompt_tokens: u32
+    reused_tokens: u32 = 0u32
+    completion_tokens: u32
+    prompt_ms: f64
+    decode_ms: f64
+    started_ns: u64
+    first_token_ns: u64
+    got_first_token: bool
+    expert_hits: i64
+    expert_lookups: i64
+    expert_offloaded: i64
+    expert_file_reads: i64
+    drafts_offered: u64 = 0u64
+    drafts_accepted: u64 = 0u64
+    draft_windows: u64 = 0u64
+    output_text: str
+    reasoning_text: str
+    response_json: str
+    tool_calls: Vec<MonitorToolCall>
+    now_ms: u64
+    now_ns: u64
+}
+
+/// Finalizes a completed (or failed) inference request across totals, bests, recent list, monitor, and logs.
+priv fn ui_finish_request(mut ui: UiTelemetryState, move info: FinishReqInfo) {
+    let FinishReqInfo {
+        req_id,
+        path,
+        api,
+        model,
+        http_status,
+        finish_reason,
+        error_msg,
+        prompt_tokens,
+        reused_tokens,
+        completion_tokens,
+        prompt_ms,
+        decode_ms,
+        started_ns,
+        first_token_ns,
+        got_first_token,
+        expert_hits,
+        expert_lookups,
+        expert_offloaded,
+        expert_file_reads,
+        drafts_offered,
+        drafts_accepted,
+        draft_windows,
+        output_text,
+        reasoning_text,
+        response_json,
+        tool_calls,
+        now_ms,
+        now_ns,
+    } = move info
+    let now_sec: u64 = now_ms / 1000u64
+    let wall_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let ttft_s: f64 = if got_first_token && first_token_ns > started_ns {
+        (first_token_ns - started_ns).to_f64() / 1_000_000_000.0
+    } else if prompt_ms > 0.0 {
+        prompt_ms / 1000.0
+    } else {
+        wall_s
+    }
+    let eff_decode_ms: f64 = if decode_ms > 0.0 {
+        decode_ms
+    } else if wall_s > ttft_s {
+        (wall_s - ttft_s) * 1000.0
+    } else {
+        wall_s * 1000.0
+    }
+    let dec_tps: f64 = if completion_tokens > 0u32 && eff_decode_ms > 0.0 {
+        completion_tokens.to_f64() / (eff_decode_ms / 1000.0)
+    } else {
+        0.0
+    }
+
+    if ui.live_req is .Some(lv) && lv.id == req_id {
+        ui.live_req = .None
+    }
+    ui.last_slot_ctx_used = prompt_tokens.to_u64() + completion_tokens.to_u64()
+    ui.last_request_at_sec = now_sec
+
+    let is_err = !error_msg.is_empty() || http_status >= 400u16
+    if !is_err {
+        ui.totals.requests += 1u64
+        ui.totals.prompt += prompt_tokens.to_u64()
+        ui.totals.reused += reused_tokens.to_u64()
+        ui.totals.written += completion_tokens.to_u64()
+        ui.totals.prompt_ms += prompt_ms
+        ui.totals.decode_ms += eff_decode_ms
+        ui.last_timings_valid = true
+        ui.last_prompt_tokens = prompt_tokens
+        ui.last_completion_tokens = completion_tokens
+        ui.last_prompt_ms = prompt_ms
+        ui.last_decode_ms = eff_decode_ms
+        ui.last_decode_tok_s = dec_tps
+
+        // Update best decode
+        if completion_tokens >= BEST_MIN_OUT && dec_tps > 0.0 {
+            let better = match ui.best_decode {
+                .Some(b) => dec_tps > b.tok_s
+                .None => true
+            }
+            if better {
+                ui.best_decode = .Some(BestDecode {
+                    tok_s: dec_tps,
+                    id: req_id.clone(),
+                    time_sec: now_sec,
+                    output_tokens: completion_tokens,
+                })
+            }
+        }
+        // Update best prefill
+        if prompt_tokens >= BEST_MIN_READ && prompt_ms > 0.0 {
+            let pre_tps: f64 = prompt_tokens.to_f64() / (prompt_ms / 1000.0)
+            if pre_tps > 0.0 && pre_tps <= 500_000.0 {
+                let better = match ui.best_prefill {
+                    .Some(b) => pre_tps > b.tok_s
+                    .None => true
+                }
+                if better {
+                    ui.best_prefill = .Some(BestPrefill {
+                        tok_s: pre_tps,
+                        id: req_id.clone(),
+                        time_sec: now_sec,
+                        read_tokens: prompt_tokens,
+                    })
+                }
+            }
+        }
+    }
+
+    let total_lookups: i64 = expert_lookups + expert_offloaded
+    let has_hit: bool = total_lookups > 0i64
+    let hit_rate: f64 = if has_hit {
+        let hr = expert_hits.to_f64() / total_lookups.to_f64()
+        if hr < 0.0 { 0.0 } else if hr > 1.0 { 1.0 } else { hr }
+    } else {
+        0.0
+    }
+    let has_pcie: bool = total_lookups > 0i64 && expert_offloaded > 0i64
+    let pcie_share: f64 = if has_pcie { expert_offloaded.to_f64() / total_lookups.to_f64() } else { 0.0 }
+    let has_ssd: bool = total_lookups > 0i64 && expert_file_reads > 0i64
+    let ssd_share: f64 = if has_ssd { expert_file_reads.to_f64() / total_lookups.to_f64() } else { 0.0 }
+
+    ring_push_recent(mut ui, CompletedReq {
+        id: req_id.clone(),
+        time_sec: now_sec,
+        model: model.clone(),
+        path: path.clone(),
+        api: api.clone(),
+        prompt_tokens,
+        reused: reused_tokens,
+        output_tokens: completion_tokens,
+        prompt_ms,
+        decode_ms: eff_decode_ms,
+        duration_s: wall_s,
+        ttft_s,
+        decode_tok_s: dec_tps,
+        finish: if is_err { "error" } else { finish_reason.clone() },
+        has_hit_rate: has_hit,
+        hit_rate,
+        has_pcie_share: has_pcie,
+        pcie_share,
+        has_ssd_share: has_ssd,
+        ssd_share,
+    })
+
+    // Update API monitor record
+    let (out_txt, out_cut) = truncate_utf8_capped(output_text, MONITOR_TEXT_CAP)
+    let (rea_txt, rea_cut) = truncate_utf8_capped(reasoning_text, MONITOR_TEXT_CAP)
+    let (resp_txt, resp_cut) = truncate_utf8_capped(response_json, MONITOR_TEXT_CAP)
+    for i in 0u64..ui.monitor.len() {
+        if ui.monitor[i].id == req_id {
+            ui.monitor[i].finished_at_ms = now_ms
+            ui.monitor[i].is_finished = true
+            ui.monitor[i].state = if is_err { "error" } else { "completed" }
+            ui.monitor[i].http_status = http_status
+            ui.monitor[i].error_msg = error_msg.clone()
+            ui.monitor[i].prompt_tokens = prompt_tokens
+            ui.monitor[i].completion_tokens = completion_tokens
+            ui.monitor[i].prompt_ms = prompt_ms
+            ui.monitor[i].decode_ms = eff_decode_ms
+            ui.monitor[i].decode_tok_s = dec_tps
+            ui.monitor[i].wallclock_s = wall_s
+            if !ui.monitor[i].has_first_token && got_first_token {
+                ui.monitor[i].first_token_s = ttft_s
+                ui.monitor[i].has_first_token = true
+            }
+            ui.monitor[i].output = out_txt
+            ui.monitor[i].output_truncated = out_cut
+            ui.monitor[i].reasoning = rea_txt
+            ui.monitor[i].reasoning_truncated = rea_cut
+            ui.monitor[i].response = resp_txt
+            ui.monitor[i].response_truncated = resp_cut
+            ui.monitor[i].tool_calls = move tool_calls
+            break
+        }
+    }
+
+    // Emit server log line
+    let log_buf = std.bytes.Bytes.with_capacity(128u64)
+    if is_err {
+        log_buf.push_str("$path $req_id error: $error_msg")
+        let _ = ring_push_log(mut ui, "srv", "err", log_buf.to_str() ?? "request error", now_ms)
+    } else {
+        log_buf.push_str("$path $req_id: prompt=$prompt_tokens")
+        if reused_tokens > 0u32 {
+            log_buf.push_str(" (reused=$reused_tokens)")
+        }
+        log_buf.push_str(" out=$completion_tokens ")
+        push_f64_1(mut log_buf, dec_tps)
+        log_buf.push_str(" tok/s (")
+        push_f64_2(mut log_buf, wall_s)
+        log_buf.push_str("s, $finish_reason")
+        if drafts_offered > 0u64 {
+            let pct: f64 = drafts_accepted.to_f64() * 100.0 / drafts_offered.to_f64()
+            log_buf.push_str(", draft=$drafts_accepted/$drafts_offered ")
+            push_f64_1(mut log_buf, pct)
+            log_buf.push_str("% win=$draft_windows")
+        }
+        log_buf.push_byte(')')
+        let _ = ring_push_log(mut ui, "srv", "info", log_buf.to_str() ?? "request done", now_ms)
+    }
+}
+
+priv fn ui_clear_monitor(mut ui: UiTelemetryState) -> u64 {
+    let keep: Vec<MonitorRecord> = []
+    let n = ui.monitor.len()
+    for _ in 0u64..n {
+        if (try ui.monitor.pop()).ok() is .Some(rec) {
+            if !rec.is_finished {
+                keep.push(move rec)
+            }
+        }
+    }
+    keep.reverse()
+    let rem = keep.len()
+    ui.monitor = move keep
+    ui.monitor_head = 0u64
+    rem
+}
+
+// ---------------------------------------------------------------------------
+// JSON Serializers for UI State, Status, Logs, Monitor, Props, Slots, Pricing
+// ---------------------------------------------------------------------------
+
+priv fn totals_cost_usd(t: UiTotals) -> f64 {
+    let inp: f64 = t.cost_input_per_million ?? 0.0
+    let out: f64 = t.cost_output_per_million ?? 0.0
+    let cw: f64 = t.cost_cache_write_per_million ?? inp
+    let ch: f64 = t.cost_cache_hit_per_million ?? inp
+    let held: u64 = if t.reused < t.prompt { t.reused } else { t.prompt }
+    let uncached: u64 = t.prompt - held
+    (uncached.to_f64() * cw + held.to_f64() * ch + t.written.to_f64() * out) / 1_000_000.0
+}
+
+priv fn push_totals_json(mut b: std.bytes.Bytes, t: UiTotals) {
+    b.push_str("{\"since\":")
+    b.push_u64(t.since_sec)
+    b.push_str(",\"requests\":")
+    b.push_u64(t.requests)
+    b.push_str(",\"prompt\":")
+    b.push_u64(t.prompt)
+    b.push_str(",\"reused\":")
+    b.push_u64(t.reused)
+    b.push_str(",\"written\":")
+    b.push_u64(t.written)
+    b.push_str(",\"prompt_ms\":")
+    push_f64_1(mut b, t.prompt_ms)
+    b.push_str(",\"decode_ms\":")
+    push_f64_1(mut b, t.decode_ms)
+    b.push_str(",\"cost_usd\":")
+    push_f64_3(mut b, totals_cost_usd(t))
+    b.push_str(",\"cost_input_per_million\":")
+    push_opt_f64_2(mut b, t.cost_input_per_million)
+    b.push_str(",\"cost_output_per_million\":")
+    push_opt_f64_2(mut b, t.cost_output_per_million)
+    b.push_str(",\"cost_cache_write_per_million\":")
+    push_opt_f64_2(mut b, t.cost_cache_write_per_million)
+    b.push_str(",\"cost_cache_hit_per_million\":")
+    push_opt_f64_2(mut b, t.cost_cache_hit_per_million)
+    b.push_byte('}')
+}
+
+priv fn push_slot_row_json(mut b: std.bytes.Bytes, ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo, now_ns: u64) {
+    b.push_str("{\"id\":0,\"n_ctx\":")
+    b.push_u64(info.context_length)
+    match ui.live_req {
+        .Some(lv) => {
+            let dec = lv.got_first_token
+            let tok_s = live_decode_tok_s(lv, now_ns)
+            let ttft_s: f64 = if dec && lv.first_token_ns > lv.started_ns {
+                (lv.first_token_ns - lv.started_ns).to_f64() / 1_000_000_000.0
+            } else {
+                0.0
+            }
+            b.push_str(",\"is_processing\":true,\"state\":")
+            if dec { b.push_str("\"decoding\"") } else { b.push_str("\"prefill\"") }
+            b.push_str(",\"api\":")
+            std.json.push_str(mut b, lv.api)
+            b.push_str(",\"model\":")
+            std.json.push_str(mut b, lv.model)
+            b.push_str(",\"tok_s\":")
+            push_f64_1(mut b, tok_s)
+            b.push_str(",\"generated\":")
+            b.push_u64(lv.generated.to_u64())
+            b.push_str(",\"max_tokens\":")
+            b.push_u64(lv.max_tokens.to_u64())
+            b.push_str(",\"prompt_tokens\":")
+            b.push_u64(lv.prompt_tokens.to_u64())
+            b.push_str(",\"prefill_done\":")
+            b.push_u64(if dec { lv.prompt_tokens.to_u64() } else { 0u64 })
+            b.push_str(",\"reused\":0,\"ttft_s\":")
+            if dec { push_f64_2(mut b, ttft_s) } else { b.push_str("null") }
+            b.push_str(",\"draft_len\":")
+            if lv.draft_len > 1u32 { b.push_u64(lv.draft_len.to_u64()) } else { b.push_str("null") }
+            b.push_str(",\"ctx_used\":")
+            b.push_u64(lv.prompt_tokens.to_u64() + lv.generated.to_u64())
+            b.push_str(",\"drafts_offered\":")
+            if lv.drafts_offered > 0u64 { b.push_u64(lv.drafts_offered) } else { b.push_str("null") }
+            b.push_str(",\"drafts_accepted\":")
+            if lv.drafts_offered > 0u64 { b.push_u64(lv.drafts_accepted) } else { b.push_str("null") }
+            b.push_str(",\"started\":")
+            b.push_u64(lv.started_sec)
+            b.push_str(",\"path\":")
+            std.json.push_str(mut b, lv.path)
+            b.push_str(",\"prompt_ms\":")
+            if lv.prompt_ms > 0.0 { push_f64_1(mut b, lv.prompt_ms) } else { b.push_str("null") }
+            b.push_str(",\"accept_pos\":null,\"accept_hist\":null,\"hit\":null}")
+        }
+        .None => {
+            b.push_str(",\"is_processing\":false,\"state\":\"idle\",\"api\":null,\"model\":null,\"tok_s\":0.0,\"generated\":0,\"max_tokens\":null,\"prompt_tokens\":0,\"prefill_done\":0,\"reused\":0,\"ttft_s\":null,\"draft_len\":null,\"ctx_used\":")
+            b.push_u64(ui.last_slot_ctx_used)
+            b.push_str(",\"drafts_offered\":null,\"drafts_accepted\":null,\"started\":null,\"path\":null,\"prompt_ms\":null,\"accept_pos\":null,\"accept_hist\":null,\"hit\":null}")
+        }
+    }
+}
+
+priv fn push_completed_req_json(mut b: std.bytes.Bytes, r: CompletedReq) {
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, r.id)
+    b.push_str(",\"time\":")
+    b.push_u64(r.time_sec)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, r.model)
+    b.push_str(",\"slot\":0,\"path\":")
+    std.json.push_str(mut b, r.path)
+    b.push_str(",\"api\":")
+    std.json.push_str(mut b, r.api)
+    b.push_str(",\"prompt_tokens\":")
+    b.push_u64(r.prompt_tokens.to_u64())
+    b.push_str(",\"reused\":")
+    b.push_u64(r.reused.to_u64())
+    b.push_str(",\"output_tokens\":")
+    b.push_u64(r.output_tokens.to_u64())
+    b.push_str(",\"prompt_ms\":")
+    push_f64_1(mut b, r.prompt_ms)
+    b.push_str(",\"decode_ms\":")
+    push_f64_1(mut b, r.decode_ms)
+    b.push_str(",\"duration_s\":")
+    push_f64_2(mut b, r.duration_s)
+    b.push_str(",\"ttft_s\":")
+    push_f64_2(mut b, r.ttft_s)
+    b.push_str(",\"decode_tok_s\":")
+    if r.decode_tok_s > 0.0 { push_f64_1(mut b, r.decode_tok_s) } else { b.push_str("null") }
+    b.push_str(",\"finish\":")
+    std.json.push_str(mut b, r.finish)
+    if r.has_hit_rate {
+        b.push_str(",\"hit_rate\":")
+        push_f64_3(mut b, r.hit_rate)
+    }
+    if r.has_pcie_share {
+        b.push_str(",\"pcie_share\":")
+        push_f64_3(mut b, r.pcie_share)
+    }
+    if r.has_ssd_share {
+        b.push_str(",\"ssd_share\":")
+        push_f64_3(mut b, r.ssd_share)
+    }
+    b.push_byte('}')
+}
+
+priv fn push_hardware_json(mut b: std.bytes.Bytes, ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo) {
+    let hw = ui.hw_last
+    let has_gpu = hw.gpu_ok || info.vram_total_mib > 0u64 || info.vram_total_bytes > 0u64
+    let vram_total: u64 = if hw.gpu_ok && hw.gpu_mem_total > 0u64 {
+        hw.gpu_mem_total
+    } else if info.vram_total_bytes > 0u64 {
+        info.vram_total_bytes
+    } else {
+        info.vram_total_mib * 1024u64 * 1024u64
+    }
+    let vram_used: u64 = if hw.gpu_ok && hw.gpu_mem_used > 0u64 {
+        hw.gpu_mem_used
+    } else if info.vram_used_bytes > 0u64 {
+        info.vram_used_bytes
+    } else {
+        info.vram_used_mib * 1024u64 * 1024u64
+    }
+    let ram_total: u64 = if hw.ram_total > 0u64 { hw.ram_total } else { info.ram_total_bytes }
+    let ram_used: u64 = if hw.ram_used > 0u64 {
+        hw.ram_used
+    } else if info.ram_total_bytes >= info.ram_available_bytes && info.ram_total_bytes > 0u64 {
+        info.ram_total_bytes - info.ram_available_bytes
+    } else {
+        info.ram_used_mib * 1024u64 * 1024u64
+    }
+
+    b.push_str("\"hardware\":{\"gpus\":[")
+    if has_gpu {
+        b.push_str("{\"index\":")
+        b.push_u64(hw.gpu_index.to_u64())
+        b.push_str(",\"util\":")
+        if hw.gpu_ok { b.push_u64(hw.gpu_util.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"mem_used\":")
+        b.push_u64(vram_used)
+        b.push_str(",\"mem_total\":")
+        b.push_u64(vram_total)
+        b.push_str(",\"temp\":")
+        if hw.gpu_ok && hw.gpu_temp > 0u32 { b.push_u64(hw.gpu_temp.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"power\":")
+        if hw.gpu_ok && hw.gpu_power_w > 0.0 { push_f64_1(mut b, hw.gpu_power_w) } else { b.push_str("null") }
+        b.push_str(",\"power_limit\":")
+        if hw.gpu_ok && hw.gpu_power_lim_w > 0.0 { push_f64_1(mut b, hw.gpu_power_lim_w) } else { b.push_str("null") }
+        b.push_str(",\"pcie_gen\":")
+        if hw.gpu_ok && hw.pcie_gen > 0u32 { b.push_u64(hw.pcie_gen.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"pcie_gen_max\":")
+        if hw.gpu_ok && hw.pcie_gen_max > 0u32 { b.push_u64(hw.pcie_gen_max.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"pcie_width\":")
+        if hw.gpu_ok && hw.pcie_width > 0u32 { b.push_u64(hw.pcie_width.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"pcie_rx_mb\":")
+        if hw.gpu_ok { push_f64_1(mut b, hw.pcie_rx_mb) } else { b.push_str("null") }
+        b.push_str(",\"pcie_tx_mb\":")
+        if hw.gpu_ok { push_f64_1(mut b, hw.pcie_tx_mb) } else { b.push_str("null") }
+        b.push_str(",\"sm_clock\":")
+        if hw.gpu_ok && hw.gpu_sm_clock > 0u32 { b.push_u64(hw.gpu_sm_clock.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"mem_clock\":")
+        if hw.gpu_ok && hw.gpu_mem_clock > 0u32 { b.push_u64(hw.gpu_mem_clock.to_u64()) } else { b.push_str("null") }
+        b.push_str(",\"throttle\":\"\",\"expert_slots\":")
+        if info.expert_slots > 0u64 { b.push_u64(info.expert_slots) } else { b.push_str("null") }
+        b.push_str(",\"h2d_gbps\":null,\"vram_parts\":")
+        if info.expert_vram_bytes > 0u64 || info.kv_mapped_bytes > 0u64 {
+            let known: u64 = info.expert_vram_bytes + info.kv_mapped_bytes
+            let other: u64 = if vram_used > known { vram_used - known } else { 0u64 }
+            b.push_str("{\"experts\":")
+            b.push_u64(info.expert_vram_bytes)
+            b.push_str(",\"kv\":")
+            b.push_u64(info.kv_mapped_bytes)
+            b.push_str(",\"other\":")
+            b.push_u64(other)
+            b.push_byte('}')
+        } else {
+            b.push_str("null")
+        }
+        b.push_byte('}')
+    }
+    b.push_str("],\"cpu\":")
+    if ui.hw_sampled { push_f64_1(mut b, hw.cpu_pct) } else { b.push_str("null") }
+    b.push_str(",\"cpu_ccd\":null,\"ram_used\":")
+    if ram_used > 0u64 { b.push_u64(ram_used) } else { b.push_str("null") }
+    b.push_str(",\"ram_total\":")
+    if ram_total > 0u64 { b.push_u64(ram_total) } else { b.push_str("null") }
+    b.push_str(",\"ram_parts\":null,\"disk_read_mb\":null,\"disk_hist\":[]},\"hardware_static\":{\"gpus\":[")
+    if has_gpu {
+        let gname: str = if !hw.gpu_name.is_empty() { hw.gpu_name.clone() } else { info.backend_name.clone() }
+        b.push_str("{\"index\":")
+        b.push_u64(hw.gpu_index.to_u64())
+        b.push_str(",\"name\":")
+        std.json.push_str(mut b, gname)
+        b.push_str(",\"bus\":")
+        if hw.gpu_bus.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, hw.gpu_bus) }
+        b.push_byte('}')
+    }
+    b.push_str("],\"cpu_name\":")
+    if hw.cpu_name.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, hw.cpu_name) }
+    b.push_str(",\"cores\":null,\"threads\":")
+    if hw.cpu_threads > 0u32 { b.push_u64(hw.cpu_threads.to_u64()) } else { b.push_str("null") }
+    b.push_str(",\"driver\":")
+    if hw.driver_ver.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, hw.driver_ver) }
+    b.push_str(",\"cuda\":")
+    if hw.cuda_ver.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, hw.cuda_ver) }
+    b.push_byte('}')
+}
+
+priv fn push_history_json(mut b: std.bytes.Bytes, ui: UiTelemetryState) {
+    let n = ui.hist.len()
+    let start = if n < MAX_HIST_SAMPLES { 0u64 } else { ui.hist_head % MAX_HIST_SAMPLES }
+    b.push_str("\"history\":{\"tok_s\":[")
+    for k in 0u64..n {
+        if k > 0u64 { b.push_byte(',') }
+        let idx = (start + k) % n
+        push_f64_1(mut b, ui.hist[idx].tok_s)
+    }
+    b.push_str("],\"prefill_tok_s_mean\":[")
+    for k in 0u64..n {
+        if k > 0u64 { b.push_byte(',') }
+        let idx = (start + k) % n
+        push_f64_1(mut b, ui.hist[idx].prefill_tok_s)
+    }
+    b.push_str("],\"slot_tok_s\":[[")
+    for k in 0u64..n {
+        if k > 0u64 { b.push_byte(',') }
+        let idx = (start + k) % n
+        push_f64_1(mut b, ui.hist[idx].tok_s)
+    }
+    b.push_str("]],\"gpus\":[")
+    if ui.hw_last.gpu_ok {
+        b.push_str("{\"index\":")
+        b.push_u64(ui.hw_last.gpu_index.to_u64())
+        b.push_str(",\"util\":[")
+        for k in 0u64..n {
+            if k > 0u64 { b.push_byte(',') }
+            let idx = (start + k) % n
+            push_f64_1(mut b, ui.hist[idx].gpu_util)
+        }
+        b.push_str("],\"power\":[")
+        for k in 0u64..n {
+            if k > 0u64 { b.push_byte(',') }
+            let idx = (start + k) % n
+            push_f64_1(mut b, ui.hist[idx].gpu_power)
+        }
+        b.push_str("],\"temp\":[")
+        for k in 0u64..n {
+            if k > 0u64 { b.push_byte(',') }
+            let idx = (start + k) % n
+            push_f64_1(mut b, ui.hist[idx].gpu_temp)
+        }
+        b.push_str("],\"mem_used\":[")
+        for k in 0u64..n {
+            if k > 0u64 { b.push_byte(',') }
+            let idx = (start + k) % n
+            b.push_u64(ui.hist[idx].gpu_mem_used)
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+}
+
+/// Formats the combined Console UI state snapshot pushed over `GET /api/state/stream`.
+/// Note: `engine` intentionally omits `"version"` (version lives in top-level `build`) to match stock Basalt-Ada.
+priv fn format_ui_state_json(ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo, now_ns: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"build\":{\"version\":")
+    std.json.push_str(mut b, UI_BUILD_VERSION)
+    b.push_str(",\"commit\":")
+    std.json.push_str(mut b, UI_BUILD_COMMIT)
+    b.push_str("},\"started\":")
+    b.push_u64(ui.started_sec)
+    b.push_str(",\"swap\":null,\"models\":[")
+    push_model_entry_json(mut b, info, ui.started_sec)
+    b.push_str("],\"engine\":{\"model\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"max_context\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"arch\":")
+    std.json.push_str(mut b, info.arch)
+    b.push_str(",\"quant\":")
+    std.json.push_str(mut b, info.quant)
+    b.push_str(",\"backend\":")
+    std.json.push_str(mut b, info.backend_name)
+    b.push_str(",\"spill\":null,\"expert_slots\":")
+    if info.expert_slots > 0u64 { b.push_u64(info.expert_slots) } else { b.push_str("null") }
+    b.push_str(",\"expert_total\":")
+    if info.expert_total > 0u64 { b.push_u64(info.expert_total) } else { b.push_str("null") }
+    b.push_str("},\"live\":{")
+
+    match ui.live_req {
+        .Some(lv) => {
+            let dec = lv.got_first_token
+            let elapsed_s: f64 = if now_ns > lv.started_ns { (now_ns - lv.started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+            let tok_s = live_decode_tok_s(lv, now_ns)
+            b.push_str("\"state\":")
+            if dec { b.push_str("\"generating\"") } else { b.push_str("\"reading\"") }
+            b.push_str(",\"prompt_tokens\":")
+            b.push_u64(lv.prompt_tokens.to_u64())
+            b.push_str(",\"generated\":")
+            b.push_u64(lv.generated.to_u64())
+            b.push_str(",\"elapsed_s\":")
+            push_f64_1(mut b, elapsed_s)
+            b.push_str(",\"tok_s\":")
+            if dec { push_f64_1(mut b, tok_s) } else { b.push_str("null") }
+            b.push_str(",\"phase\":")
+            if dec { b.push_str("\"decoding\"") } else { b.push_str("\"prefill\"") }
+            b.push_str(",\"prefill_tok_s_mean\":")
+            if !dec && lv.prefill_tok_s > 0.0 { push_f64_1(mut b, lv.prefill_tok_s) } else { b.push_str("null") }
+            b.push_str(",\"load\":null,\"queued\":0,\"slots\":{\"total\":1,\"active\":1,\"queue_depth\":0},\"queue\":[],\"kv\":{\"used_tokens\":")
+            b.push_u64(lv.prompt_tokens.to_u64() + lv.generated.to_u64())
+            b.push_str(",\"capacity_tokens\":")
+            b.push_u64(info.context_length)
+            b.push_str("},\"preempted\":null}")
+        }
+        .None => {
+            b.push_str("\"state\":")
+            if info.loaded { b.push_str("\"idle\"") } else { b.push_str("\"unloaded\"") }
+            b.push_str(",\"prompt_tokens\":null,\"generated\":null,\"elapsed_s\":null,\"tok_s\":null,\"phase\":null,\"prefill_tok_s_mean\":null,\"load\":null,\"queued\":0,\"slots\":{\"total\":1,\"active\":0,\"queue_depth\":0},\"queue\":[],\"kv\":{\"used_tokens\":0,\"capacity_tokens\":")
+            b.push_u64(info.context_length)
+            b.push_str("},\"preempted\":null}")
+        }
+    }
+
+    b.push_str(",\"slots\":[")
+    if info.loaded {
+        push_slot_row_json(mut b, ui, info, now_ns)
+    }
+    b.push_str("],\"requests\":[")
+    let rn = ui.recent.len()
+    let rstart = if rn < MAX_RECENT_REQS { 0u64 } else { ui.recent_head % MAX_RECENT_REQS }
+    for k in 0u64..rn {
+        if k > 0u64 { b.push_byte(',') }
+        // Newest first
+        let idx = (rstart + (rn - 1u64 - k)) % rn
+        push_completed_req_json(mut b, ui.recent[idx])
+    }
+    b.push_str("],\"best\":{")
+    let wrote_best = false
+    if ui.best_decode is .Some(bd) {
+        b.push_str("\"decode\":{\"tok_s\":")
+        push_f64_1(mut b, bd.tok_s)
+        b.push_str(",\"id\":")
+        std.json.push_str(mut b, bd.id)
+        b.push_str(",\"time\":")
+        b.push_u64(bd.time_sec)
+        b.push_str(",\"output_tokens\":")
+        b.push_u64(bd.output_tokens.to_u64())
+        b.push_byte('}')
+        wrote_best = true
+    }
+    if ui.best_prefill is .Some(bp) {
+        if wrote_best { b.push_byte(',') }
+        b.push_str("\"prefill\":{\"tok_s\":")
+        push_f64_1(mut b, bp.tok_s)
+        b.push_str(",\"id\":")
+        std.json.push_str(mut b, bp.id)
+        b.push_str(",\"time\":")
+        b.push_u64(bp.time_sec)
+        b.push_str(",\"read_tokens\":")
+        b.push_u64(bp.read_tokens.to_u64())
+        b.push_byte('}')
+    }
+    b.push_str("},\"experts_map\":null,\"gaps\":null,\"totals\":")
+    push_totals_json(mut b, ui.totals)
+    b.push_str(",\"conversation\":{\"cache_mib\":0,\"disk_mib\":0},")
+    push_hardware_json(mut b, ui, info)
+    b.push_byte(',')
+    push_history_json(mut b, ui)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn format_status_json(ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo, now_ns: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, info.model_id)
+    match ui.live_req {
+        .Some(lv) => {
+            let dec = lv.got_first_token
+            let elapsed_s: f64 = if now_ns > lv.started_ns { (now_ns - lv.started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+            let tok_s = live_decode_tok_s(lv, now_ns)
+            b.push_str(",\"busy\":true,\"queued\":0,\"phase\":")
+            if dec { b.push_str("\"decoding\"") } else { b.push_str("\"prefill\"") }
+            b.push_str(",\"generated\":")
+            b.push_u64(lv.generated.to_u64())
+            b.push_str(",\"prompt_tokens\":")
+            b.push_u64(lv.prompt_tokens.to_u64())
+            b.push_str(",\"elapsed_s\":")
+            push_f64_1(mut b, elapsed_s)
+            if dec {
+                b.push_str(",\"tokens_per_s\":")
+                push_f64_1(mut b, tok_s)
+                b.push_str(",\"tokens_per_s_mean\":")
+                push_f64_1(mut b, tok_s)
+            }
+            b.push_byte('}')
+        }
+        .None => {
+            b.push_str(",\"busy\":false,\"queued\":0,\"phase\":null,\"generated\":0}")
+        }
+    }
+    b.to_str() ?? "{\"busy\":false}"
+}
+
+priv fn format_v1_status_json(ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo, now_sec: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    let busy = ui.live_req is .Some(_)
+    let uptime: u64 = if now_sec >= ui.started_sec { now_sec - ui.started_sec } else { 0u64 }
+    b.push_str("{\"service\":\"basalt\",\"engine\":")
+    std.json.push_str(mut b, UI_BUILD_VERSION)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"loaded\":")
+    if info.loaded { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"loading\":false,\"load\":null,\"asleep\":false,\"auto_load\":false,\"external_sleep\":false,\"started\":")
+    b.push_u64(ui.started_sec)
+    b.push_str(",\"uptime_s\":")
+    b.push_u64(uptime)
+    b.push_str(",\"cache_max_tokens\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"context\":{\"native\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"max_positions\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"elastic_kv_ceiling\":null},\"concurrency\":{\"serving\":1,\"requested\":1,\"running\":")
+    b.push_u64(if busy { 1u64 } else { 0u64 })
+    b.push_str(",\"queued\":0,\"preempted\":0,\"preemptions\":0},\"dialects\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\"],\"vision\":{\"enabled\":false,\"available\":false,\"error\":null},\"activity\":{\"requests\":")
+    b.push_u64(ui.totals.requests + (if busy { 1u64 } else { 0u64 }))
+    b.push_str(",\"in_flight\":")
+    b.push_u64(if busy { 1u64 } else { 0u64 })
+    b.push_str(",\"last_request_at\":")
+    if ui.last_request_at_sec > 0u64 { b.push_u64(ui.last_request_at_sec) } else { b.push_str("null") }
+    b.push_str("},\"models\":[")
+    push_model_entry_json(mut b, info, ui.started_sec)
+    b.push_str("],\"swap\":null}")
+    b.to_str() ?? "{\"service\":\"basalt\"}"
+}
+
+priv fn format_props_json(info: basalt_blood.engine.ModelInfo) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"default_generation_settings\":{\"n_ctx\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"params\":{\"temperature\":0.7,\"top_p\":0.95,\"top_k\":40,\"min_p\":0.05,\"n_predict\":-1}},\"total_slots\":1,\"model_alias\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"chat_template\":\"\",\"modalities\":{\"vision\":false,\"video\":false},\"models_autoload\":false,\"is_sleeping\":false,\"chat_template_caps\":{},\"build_info\":\"basalt ")
+    b.push_str(UI_BUILD_VERSION)
+    b.push_str("\",\"basalt\":{\"version\":")
+    std.json.push_str(mut b, UI_BUILD_VERSION)
+    b.push_str(",\"capabilities\":[\"logprobs\"]}}")
+    b.to_str() ?? "{}"
+}
+
+priv fn format_slots_json(ui: UiTelemetryState, info: basalt_blood.engine.ModelInfo, now_ns: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte('[')
+    if info.loaded {
+        push_slot_row_json(mut b, ui, info, now_ns)
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+priv fn push_log_entry_json(mut b: std.bytes.Bytes, e: LogEntry) {
+    b.push_str("{\"id\":")
+    b.push_u64(e.id)
+    b.push_str(",\"t\":")
+    push_f64_3(mut b, e.t_ms.to_f64() / 1000.0)
+    b.push_str(",\"src\":")
+    std.json.push_str(mut b, e.src)
+    b.push_str(",\"lvl\":")
+    std.json.push_str(mut b, e.lvl)
+    b.push_str(",\"msg\":")
+    std.json.push_str(mut b, e.msg)
+    b.push_byte('}')
+}
+
+priv fn format_logs_json(ui: UiTelemetryState, after_id: u64, limit: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let n = ui.logs.len()
+    let start = if n < MAX_LOG_ENTRIES { 0u64 } else { ui.logs_head % MAX_LOG_ENTRIES }
+    let matched: Vec<u64> = []
+    for k in 0u64..n {
+        let idx = (start + k) % n
+        if ui.logs[idx].id > after_id {
+            matched.push(idx)
+        }
+    }
+    let skip: u64 = if matched.len() > limit { matched.len() - limit } else { 0u64 }
+    b.push_str("{\"lines\":[")
+    let wrote = false
+    for j in skip..matched.len() {
+        if wrote { b.push_byte(',') }
+        wrote = true
+        push_log_entry_json(mut b, ui.logs[matched[j]])
+    }
+    b.push_str("],\"last\":")
+    b.push_u64(ui.next_log_id)
+    b.push_byte('}')
+    b.to_str() ?? "{\"lines\":[],\"last\":0}"
+}
+
+priv fn format_logs_stream_frame_json(ui: UiTelemetryState, after_opt: Option<u64>, limit: u64, client_instance: str) -> str {
+    let n = ui.logs.len()
+    let start = if n < MAX_LOG_ENTRIES { 0u64 } else { ui.logs_head % MAX_LOG_ENTRIES }
+    let reset_inst = !client_instance.is_empty() && client_instance != ui.instance_id
+    let reset_after = match after_opt {
+        .Some(a) => a > ui.next_log_id
+        .None => false
+    }
+    let reset = reset_inst || reset_after
+    let eff_after: Option<u64> = if reset { .None } else { after_opt }
+    let dropped: bool = match eff_after {
+        .Some(a) => n > 0u64 && ui.logs[start].id > 1u64 && a < (ui.logs[start].id - 1u64)
+        .None => false
+    }
+    let matched: Vec<u64> = []
+    for k in 0u64..n {
+        let idx = (start + k) % n
+        let take = match eff_after {
+            .Some(a) => ui.logs[idx].id > a
+            .None => true
+        }
+        if take { matched.push(idx) }
+    }
+    let from_i: u64 = match eff_after {
+        .None => if matched.len() > limit { matched.len() - limit } else { 0u64 }
+        .Some(_) => 0u64
+    }
+    let to_i: u64 = match eff_after {
+        .None => matched.len()
+        .Some(_) => if matched.len() > limit { limit } else { matched.len() }
+    }
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"lines\":[")
+    let last_sent: u64 = ui.next_log_id
+    let wrote = false
+    for j in from_i..to_i {
+        if wrote { b.push_byte(',') }
+        wrote = true
+        let e = ui.logs[matched[j]]
+        last_sent = e.id
+        push_log_entry_json(mut b, e)
+    }
+    b.push_str("],\"last\":")
+    b.push_u64(ui.next_log_id)
+    b.push_str(",\"next\":")
+    b.push_u64(last_sent)
+    b.push_str(",\"instance_id\":")
+    std.json.push_str(mut b, ui.instance_id)
+    b.push_str(",\"reset\":")
+    if reset { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"dropped\":")
+    if dropped { b.push_str("true") } else { b.push_str("false") }
+    b.push_byte('}')
+    b.to_str() ?? "{\"lines\":[],\"last\":0,\"next\":0,\"instance_id\":\"\",\"reset\":false,\"dropped\":false}"
+}
+
+priv fn push_monitor_common_fields(mut b: std.bytes.Bytes, r: MonitorRecord) {
+    b.push_str("\"id\":")
+    std.json.push_str(mut b, r.id)
+    b.push_str(",\"path\":")
+    std.json.push_str(mut b, r.path)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, r.model)
+    b.push_str(",\"started_at\":")
+    push_f64_3(mut b, r.started_at_ms.to_f64() / 1000.0)
+    b.push_str(",\"finished_at\":")
+    if r.is_finished { push_f64_3(mut b, r.finished_at_ms.to_f64() / 1000.0) } else { b.push_str("null") }
+    b.push_str(",\"state\":")
+    std.json.push_str(mut b, r.state)
+    b.push_str(",\"stream\":")
+    if r.stream { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"response_format\":")
+    if r.response_format.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, r.response_format) }
+    b.push_str(",\"input_truncated\":")
+    if r.input_truncated { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"output_truncated\":")
+    if r.output_truncated { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"reasoning_truncated\":")
+    if r.reasoning_truncated { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"response_truncated\":")
+    if r.response_truncated { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"tool_calls_truncated\":false,\"error\":")
+    if r.error_msg.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_str("{\"message\":")
+        std.json.push_str(mut b, r.error_msg)
+        b.push_byte('}')
+    }
+    b.push_str(",\"http_status\":")
+    if r.http_status > 0u16 { b.push_u64(r.http_status.to_u64()) } else { b.push_str("null") }
+    b.push_str(",\"usage\":")
+    if r.prompt_tokens > 0u32 || r.completion_tokens > 0u32 {
+        b.push_str("{\"prompt_tokens\":")
+        b.push_u64(r.prompt_tokens.to_u64())
+        b.push_str(",\"completion_tokens\":")
+        b.push_u64(r.completion_tokens.to_u64())
+        b.push_str(",\"total_tokens\":")
+        b.push_u64(r.prompt_tokens.to_u64() + r.completion_tokens.to_u64())
+        b.push_byte('}')
+    } else {
+        b.push_str("{}")
+    }
+    b.push_str(",\"timings\":")
+    if r.is_finished {
+        b.push_str("{\"prompt_n\":")
+        b.push_u64(r.prompt_tokens.to_u64())
+        b.push_str(",\"prompt_ms\":")
+        push_f64_1(mut b, r.prompt_ms)
+        b.push_str(",\"predicted_n\":")
+        b.push_u64(r.completion_tokens.to_u64())
+        b.push_str(",\"decode_ms\":")
+        push_f64_1(mut b, r.decode_ms)
+        b.push_str(",\"predicted_per_second\":")
+        push_f64_1(mut b, r.decode_tok_s)
+        b.push_str(",\"cache_n\":0}")
+    } else {
+        b.push_str("{}")
+    }
+    b.push_str(",\"wallclock_s\":")
+    if r.is_finished { push_f64_3(mut b, r.wallclock_s) } else { b.push_str("null") }
+    b.push_str(",\"first_token_s\":")
+    if r.has_first_token { push_f64_3(mut b, r.first_token_s) } else { b.push_str("null") }
+}
+
+priv fn format_monitor_list_json(ui: UiTelemetryState) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let n = ui.monitor.len()
+    let start = if n < MAX_MONITOR_RECS { 0u64 } else { ui.monitor_head % MAX_MONITOR_RECS }
+    let in_flight: u64 = if ui.live_req is .Some(_) { 1u64 } else { 0u64 }
+    b.push_str("{\"requests\":[")
+    for k in 0u64..n {
+        if k > 0u64 { b.push_byte(',') }
+        let idx = (start + (n - 1u64 - k)) % n
+        b.push_byte('{')
+        push_monitor_common_fields(mut b, ui.monitor[idx])
+        b.push_byte('}')
+    }
+    b.push_str("],\"in_flight\":")
+    b.push_u64(in_flight)
+    b.push_str(",\"capacity\":")
+    b.push_u64(MAX_MONITOR_RECS)
+    b.push_byte('}')
+    b.to_str() ?? "{\"requests\":[],\"in_flight\":0,\"capacity\":100}"
+}
+
+priv fn format_monitor_detail_json(ui: UiTelemetryState, req_id: str) -> Option<str> {
+    let n = ui.monitor.len()
+    for i in 0u64..n {
+        if ui.monitor[i].id == req_id {
+            let r = ui.monitor[i]
+            let b = std.bytes.Bytes.with_capacity(1024u64 + r.input.len() + r.output.len() + r.reasoning.len())
+            b.push_byte('{')
+            push_monitor_common_fields(mut b, r)
+            b.push_str(",\"input\":")
+            std.json.push_str(mut b, r.input)
+            b.push_str(",\"output\":")
+            std.json.push_str(mut b, r.output)
+            b.push_str(",\"reasoning\":")
+            std.json.push_str(mut b, r.reasoning)
+            b.push_str(",\"response\":")
+            std.json.push_str(mut b, r.response)
+            b.push_str(",\"tools\":[")
+            for ti in 0u64..r.tools.len() {
+                if ti > 0u64 { b.push_byte(',') }
+                b.push_str("{\"name\":")
+                std.json.push_str(mut b, r.tools[ti].name)
+                b.push_str(",\"description\":")
+                std.json.push_str(mut b, r.tools[ti].description)
+                b.push_str(",\"params\":[]}")
+            }
+            b.push_str("],\"tool_calls\":[")
+            for ci in 0u64..r.tool_calls.len() {
+                if ci > 0u64 { b.push_byte(',') }
+                b.push_str("{\"id\":")
+                std.json.push_str(mut b, r.tool_calls[ci].id)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, r.tool_calls[ci].name)
+                b.push_str(",\"arguments\":")
+                std.json.push_str(mut b, r.tool_calls[ci].arguments)
+                b.push_byte('}')
+            }
+            b.push_str("]}")
+            return .Some(b.to_str() ?? "{}")
+        }
+    }
+    .None
+}
+
+priv fn parse_optional_price(c: std.json.Cursor, key: str) -> (bool, Option<f64>) fails { std.json.Bad } {
+    let .Some(fc) = c.opt_field(key)? else { return (false, .None) }
+    match fc.kind()? {
+        .Null => (true, .None)
+        .Number => {
+            let v = fc.as_f64()?
+            if !(v == v) || v < 0.0 || v > 1_000_000.0 {
+                (true, .Some(0.0))
+            } else {
+                (true, .Some(v))
+            }
+        }
+        _ => (false, .None)
+    }
+}
+
+priv fn apply_pricing_json(mut ui: UiTelemetryState, body: [u8]) -> str fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "send a JSON object" }
+        }
+        let changed: Vec<str> = []
+        let (has_in, v_in) = parse_optional_price(root, "cost_input_per_million")?
+        if has_in {
+            ui.totals.cost_input_per_million = v_in
+            changed.push("cost_input_per_million")
+        }
+        let (has_out, v_out) = parse_optional_price(root, "cost_output_per_million")?
+        if has_out {
+            ui.totals.cost_output_per_million = v_out
+            changed.push("cost_output_per_million")
+        }
+        let (has_cw, v_cw) = parse_optional_price(root, "cost_cache_write_per_million")?
+        if has_cw {
+            ui.totals.cost_cache_write_per_million = v_cw
+            changed.push("cost_cache_write_per_million")
+        }
+        let (has_ch, v_ch) = parse_optional_price(root, "cost_cache_hit_per_million")?
+        if has_ch {
+            ui.totals.cost_cache_hit_per_million = v_ch
+            changed.push("cost_cache_hit_per_million")
+        }
+        let b = std.bytes.Bytes.with_capacity(384u64)
+        b.push_str("{\"status\":\"ok\",\"changed\":[")
+        for i in 0u64..changed.len() {
+            if i > 0u64 { b.push_byte(',') }
+            std.json.push_str(mut b, changed[i])
+        }
+        b.push_str("],\"totals\":")
+        push_totals_json(mut b, ui.totals)
+        b.push_byte('}')
+        b.to_str() ?? "{\"status\":\"ok\"}"
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+priv fn reset_ui_totals(mut ui: UiTelemetryState, now_sec: u64) {
+    ui.totals.since_sec = now_sec
+    ui.totals.requests = 0u64
+    ui.totals.prompt = 0u64
+    ui.totals.reused = 0u64
+    ui.totals.written = 0u64
+    ui.totals.prompt_ms = 0.0
+    ui.totals.decode_ms = 0.0
+}

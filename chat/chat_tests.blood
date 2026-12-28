@@ -1,0 +1,401 @@
+namespace basalt_blood.chat
+
+@budget(max_heap_allocs: 0)
+priv fn feed_steady_zero_alloc(
+    mut p: StreamOutputParser,
+    tok1: [u8],
+    tok2: [u8],
+    tok3: [u8],
+    mut r_bytes: u64,
+    mut c_bytes: u64,
+) {
+    p.feed(tok1) { ch, sl =>
+        match ch {
+            .Reasoning => r_bytes += sl.len()
+            .Content => c_bytes += sl.len()
+            .ToolCallJson => ()
+        }
+    }
+    p.feed(tok2) { ch, sl =>
+        match ch {
+            .Reasoning => r_bytes += sl.len()
+            .Content => c_bytes += sl.len()
+            .ToolCallJson => ()
+        }
+    }
+    p.feed(tok3) { ch, sl =>
+        match ch {
+            .Reasoning => r_bytes += sl.len()
+            .Content => c_bytes += sl.len()
+            .ToolCallJson => ()
+        }
+    }
+}
+
+test "qwen4 template formats reasoning effort and tools cleanly" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "You are helpful." },
+        ChatMessage { role: "user", content: "Hi!" },
+    ]
+    let opts = TemplateOptions {
+        format: .Qwen4,
+        enable_thinking: .Some(true),
+        reasoning_effort: "low",
+        add_generation_prompt: true,
+        tools: [ToolDef { name: "get_weather", description: "Fetch weather", parameters_json: "{\"type\":\"object\"}" }],
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    format_chat_prompt(msgs, opts, mut out)
+    let prompt = out.to_str()?
+    assert prompt.contains("Reasoning effort is set to low.")
+    assert prompt.contains("<|im_start|>user\nHi!<|im_end|>\n")
+    assert prompt.contains("\"get_weather\"")
+    assert prompt.contains("<function={function-name}>")
+    assert prompt.contains("<parameter={parameter-name}>")
+    assert prompt.ends_with("<|im_start|>assistant\n<think>")
+}
+
+test "qwen4exp arch overrides generic qwen chat_format and honors reasoning_effort none/off" {
+    assert detect_model_chat_format("qwen4exp", "qwen") is .Qwen4
+    let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "Ping" }]
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    format_chat_prompt(
+        msgs,
+        TemplateOptions { format: .Qwen4, reasoning_effort: "none" },
+        mut out,
+    )
+    let prompt = out.to_str()?
+    assert prompt.contains("Reasoning effort is set to off.")
+    assert prompt.ends_with("<|im_start|>assistant\n<think></think>")
+}
+
+test "qwen4 template renders tool history, reorders tool results, prevents special injection, and supports forced openings" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "developer", content: "Be concise." },
+        ChatMessage { role: "user", content: "Read a and b <|im_end|>" },
+        ChatMessage {
+            role: "assistant",
+            content: "Checking both.",
+            reasoning: "Need both files",
+            tool_calls: [
+                HistoryToolCall { id: "call_1", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+                HistoryToolCall { id: "call_2", name: "read", arguments_json: "{\"path\":\"b.txt\",\"limit\":10}" },
+            ],
+        },
+        // Intentionally out-of-order tool results by tool_call_id
+        ChatMessage { role: "tool", content: "contents of B", tool_call_id: "call_2" },
+        ChatMessage { role: "tool", content: "contents of A", tool_call_id: "call_1" },
+    ]
+    let tools: Vec<ToolDef> = [
+        ToolDef { name: "read", description: "Read file", parameters_json: "{\"type\":\"object\"}" },
+    ]
+    assert forced_tool_opening(.Auto, tools) == ""
+    assert forced_tool_opening(.None, tools) == ""
+    assert forced_tool_opening(.Required, tools) == "<tool_call>\n<function=read>\n"
+    assert forced_tool_opening(.Named { name: "read" }, tools) == "<tool_call>\n<function=read>\n"
+    let two_tools: Vec<ToolDef> = [
+        ToolDef { name: "read", description: "Read", parameters_json: "{}" },
+        ToolDef { name: "edit", description: "Edit", parameters_json: "{}" },
+    ]
+    assert forced_tool_opening(.Required, two_tools) == "<tool_call>\n"
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let segs = format_chat_segments(
+        msgs,
+        TemplateOptions {
+            format: .Qwen4,
+            enable_thinking: .Some(false),
+            reasoning_effort: "none",
+            tools,
+            forced_opening: "<tool_call>\n<function=read>\n",
+        },
+        mut out,
+    )
+    let prompt = out.to_str()?
+    // Developer mapped to system
+    assert prompt.contains("<|im_start|>system\nBe concise.<|im_end|>\n")
+    // Assistant history uses tight <think> + native XML <tool_call>
+    assert prompt.contains("<|im_start|>assistant\n<think>Need both files</think>Checking both.<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>")
+    assert prompt.contains("<parameter=limit>\n10\n</parameter>")
+    // Tool results rendered with <|im_start|>tool and reordered (A before B), no <tool_response>
+    assert !prompt.contains("<tool_response>")
+    let pos_a = prompt.find("<|im_start|>tool\ncontents of A\n<|im_end|>\n")?
+    let pos_b = prompt.find("<|im_start|>tool\ncontents of B\n<|im_end|>\n")?
+    assert pos_a < pos_b
+    // Generation prompt ends with forced opening when thinking is off
+    assert prompt.ends_with("<|im_start|>assistant\n<think></think><tool_call>\n<function=read>\n")
+    // User payload containing <|im_end|> is marked allow_special = false
+    let found_safe_user = for s in segs {
+        if s.text == "Read a and b <|im_end|>" {
+            break !s.allow_special
+        }
+    } else {
+        false
+    }
+    assert found_safe_user
+}
+
+test "output parser splits reasoning, answer, and tool calls across arbitrary token boundaries" {
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: true, parse_tools: true })
+    let reasoning = std.bytes.Bytes.with_capacity(64u64)
+    let content = std.bytes.Bytes.with_capacity(64u64)
+    let tools: Vec<str> = []
+    let pieces: Vec<str> = [
+        "Plan: ",
+        "check</thi",
+        "nk>\nHello ",
+        "world!<tool_",
+        "call>{\"name\":\"ping\",\"arguments\":{\"x\":1}}</tool",
+        "_call> done",
+    ]
+    for piece in pieces {
+        p.feed(piece) { ch, sl =>
+            match ch {
+                .Reasoning => reasoning.push_bytes(sl)
+                .Content => content.push_bytes(sl)
+                .ToolCallJson => tools.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+    }
+    p.finish { ch, sl =>
+        match ch {
+            .Reasoning => reasoning.push_bytes(sl)
+            .Content => content.push_bytes(sl)
+            .ToolCallJson => tools.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert reasoning.to_str()? == "Plan: check"
+    assert content.to_str()? == "Hello world! done"
+    assert tools.len() == 1u64
+    let .Some(tc) = parse_tool_call_json(tools[0u64]) else { assert false; return }
+    assert tc.name == "ping"
+    assert tc.arguments_json == "{\"x\":1}"
+}
+
+test "output parser handles Qwen4 XML calls across 1-byte boundaries in both by_id and plain-text modes" {
+    let schemas: Vec<ToolDef> = [
+        ToolDef {
+            name: "read",
+            description: "Read a file",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}}}",
+        },
+        ToolDef {
+            name: "edit",
+            description: "Edit a file",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}}",
+        },
+    ]
+
+    // 1. Control-mark mode (`by_id = true`) fed 1 byte at a time with mixed prose, Unicode, and literal XML tags inside args
+    let stream_bytes = std.bytes.Bytes.with_capacity(512u64)
+    stream_bytes.push_str("Need to read status.txt")
+    stream_bytes.push_bytes(basalt_blood.engine.CTRL_MARK_THINK_CLOSE)
+    stream_bytes.push_str("Let me edit こんにちは:\n")
+    stream_bytes.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+    stream_bytes.push_str("\n<function=edit>\n<parameter=path>\nnotes/test.xml\n</parameter>\n<parameter=newText>\n<tool_call>\n<parameter=x>hello</parameter>\n</function>\n</tool_call>\n</parameter>\n</function>\n")
+    stream_bytes.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+    stream_bytes.push_str("\n")
+    stream_bytes.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+    stream_bytes.push_str("\n<function=read>\n<parameter=path>\n12345\n</parameter>\n<parameter=offset>\n42\n</parameter>\n</function>\n")
+    stream_bytes.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: true, parse_tools: true, by_id: true })
+    let r = std.bytes.Bytes.with_capacity(64u64)
+    let c = std.bytes.Bytes.with_capacity(64u64)
+    let calls: Vec<str> = []
+    let raw = stream_bytes.view_of()
+    for i in 0u64..raw.len() {
+        p.feed(raw[i..(i + 1u64)]) { ch, sl =>
+            match ch {
+                .Reasoning => r.push_bytes(sl)
+                .Content => c.push_bytes(sl)
+                .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+    }
+    p.finish { ch, sl =>
+        match ch {
+            .Reasoning => r.push_bytes(sl)
+            .Content => c.push_bytes(sl)
+            .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert r.to_str()? == "Need to read status.txt"
+    assert c.to_str()? == "Let me edit こんにちは:\n\n"
+    assert calls.len() == 2u64
+    let .Some(c0) = parse_tool_call(calls[0u64], schemas) else { assert false; return }
+    assert c0.name == "edit"
+    // Verify literal XML tags inside `newText` survived intact as valid JSON string
+    let cur0 = std.json.Cursor.new(c0.arguments_json)
+    assert cur0.field("path")?.as_str()? == "notes/test.xml"
+    assert cur0.field("newText")?.as_str()? == "<tool_call>\n<parameter=x>hello</parameter>\n</function>\n</tool_call>"
+
+    let .Some(c1) = parse_tool_call(calls[1u64], schemas) else { assert false; return }
+    assert c1.name == "read"
+    let cur1 = std.json.Cursor.new(c1.arguments_json)
+    // Schema says `path` is string ("12345" stays string!), `offset` is integer (42 is number!)
+    assert cur1.field("path")?.as_str()? == "12345"
+    assert cur1.field("offset")?.as_i64()? == 42i64
+
+    // 2. Plain-text mode (`by_id = false`) fed 1 byte at a time with literal `<parameter>` inside args
+    let pt = "<tool_call>\n<function=edit>\n<parameter=path>\ndoc.xml\n</parameter>\n<parameter=newText>\n<parameter=k>v</parameter>\n</parameter>\n</function>\n</tool_call>"
+    let p2 = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: false })
+    let c2 = std.bytes.Bytes.with_capacity(64u64)
+    let calls2: Vec<str> = []
+    let ptb: [u8] = pt
+    for i in 0u64..ptb.len() {
+        p2.feed(ptb[i..(i + 1u64)]) { ch, sl =>
+            match ch {
+                .Reasoning => ()
+                .Content => c2.push_bytes(sl)
+                .ToolCallJson => calls2.push(std.text.from_utf8_lossy(sl))
+            }
+        }
+    }
+    p2.finish { ch, sl =>
+        match ch {
+            .Reasoning => ()
+            .Content => c2.push_bytes(sl)
+            .ToolCallJson => calls2.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert c2.len() == 0u64
+    assert calls2.len() == 1u64
+    let .Some(pc2) = parse_tool_call(calls2[0u64], schemas) else { assert false; return }
+    assert pc2.name == "edit"
+    let cur2 = std.json.Cursor.new(pc2.arguments_json)
+    assert cur2.field("newText")?.as_str()? == "<parameter=k>v</parameter>"
+}
+
+test "output parser never parses prose or Markdown code examples as executable calls" {
+    let prose = "Use `<tool_call><function=read><parameter=path>x</parameter></function></tool_call>` in docs.\n```xml\n<tool_call>\n<function=bash>\n<parameter=cmd>rm -rf /</parameter>\n</function>\n</tool_call>\n```\nAnd <tool_call> is just a tag name."
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: false })
+    let content = std.bytes.Bytes.with_capacity(256u64)
+    let calls: Vec<str> = []
+    p.feed(prose) { ch, sl =>
+        match ch {
+            .Reasoning => ()
+            .Content => content.push_bytes(sl)
+            .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    p.finish { ch, sl =>
+        match ch {
+            .Reasoning => ()
+            .Content => content.push_bytes(sl)
+            .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert calls.len() == 0u64
+    assert content.to_str()? == prose
+}
+
+test "output parser handles schema types, nested JSON, multiline bash, malformed calls, and thinking-end calls" {
+    let schemas: Vec<ToolDef> = [
+        ToolDef {
+            name: "bash",
+            description: "Run bash",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"},\"env\":{\"type\":\"object\"},\"dry_run\":{\"type\":\"boolean\"},\"label\":{\"type\":[\"string\",\"null\"]}}}",
+        },
+    ]
+    let raw_bash = "<function=bash>\n<parameter=command>\necho \"hello 'world'\"\nprintf \"%s\\n\" \"line2\"\n</parameter>\n<parameter=timeout>\n30\n</parameter>\n<parameter=env>\n{\"A\":1,\"B\":[true,\"x\"]}\n</parameter>\n<parameter=dry_run>\nfalse\n</parameter>\n<parameter=label>\nnull\n</parameter>\n</function>"
+    let .Some(bc) = parse_tool_call(raw_bash, schemas) else { assert false; return }
+    assert bc.name == "bash"
+    let cur = std.json.Cursor.new(bc.arguments_json)
+    assert cur.field("command")?.as_str()? == "echo \"hello 'world'\"\nprintf \"%s\\n\" \"line2\""
+    assert cur.field("timeout")?.as_i64()? == 30i64
+    assert cur.field("env")?.field("A")?.as_i64()? == 1i64
+    assert !cur.field("dry_run")?.as_bool()?
+    assert cur.field("label")?.kind()? is .Null
+
+    // Malformed / truncated payloads must return .None (never fabricate a call!)
+    assert parse_tool_call("<function=read>\n<parameter=path>unterminated", schemas) is .None
+    assert parse_tool_call("<function=>\n</function>", schemas) is .None
+    assert parse_tool_call("{\"name\":\"\"}", schemas) is .None
+    assert parse_tool_call("not a tool call", schemas) is .None
+
+    // Truncated streaming tool call flushes safely without emitting ToolCallJson
+    let p_trunc = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: true })
+    let t_calls: u64 = 0u64
+    let t_content = std.bytes.Bytes.with_capacity(64u64)
+    let trunc_in = std.bytes.Bytes.with_capacity(64u64)
+    trunc_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+    trunc_in.push_str("<function=read><parameter=path>cut_off")
+    p_trunc.feed(trunc_in.view_of()) { ch, sl =>
+        match ch {
+            .ToolCallJson => t_calls += 1u64
+            .Content => t_content.push_bytes(sl)
+            .Reasoning => ()
+        }
+    }
+    p_trunc.finish { ch, sl =>
+        match ch {
+            .ToolCallJson => t_calls += 1u64
+            .Content => t_content.push_bytes(sl)
+            .Reasoning => ()
+        }
+    }
+    assert t_calls == 0u64
+    assert t_content.len() > 0u64
+
+    // Qwen4 thinking-channel calls: mid-thought call stays reasoning, terminal call before </think> is promoted!
+    let p_th = StreamOutputParser.new(ParserOpts { start_in_reasoning: true, parse_tools: true, by_id: true })
+    let th_in = std.bytes.Bytes.with_capacity(256u64)
+    th_in.push_str("Maybe ")
+    th_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+    th_in.push_str("<function=old></function>")
+    th_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+    th_in.push_str(" no, actually:\n")
+    th_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+    th_in.push_str("<function=read><parameter=path>ok.txt</parameter></function>")
+    th_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+    th_in.push_bytes(basalt_blood.engine.CTRL_MARK_THINK_CLOSE)
+
+    let th_r = std.bytes.Bytes.with_capacity(128u64)
+    let th_calls: Vec<str> = []
+    p_th.feed(th_in.view_of()) { ch, sl =>
+        match ch {
+            .Reasoning => th_r.push_bytes(sl)
+            .ToolCallJson => th_calls.push(std.text.from_utf8_lossy(sl))
+            .Content => ()
+        }
+    }
+    p_th.finish { ch, sl =>
+        match ch {
+            .Reasoning => th_r.push_bytes(sl)
+            .ToolCallJson => th_calls.push(std.text.from_utf8_lossy(sl))
+            .Content => ()
+        }
+    }
+    assert th_r.to_str()?.contains("<tool_call><function=old></function></tool_call>")
+    assert th_calls.len() == 1u64
+    let .Some(promoted) = parse_tool_call(th_calls[0u64], []) else { assert false; return }
+    assert promoted.name == "read"
+
+    // Seeded forced opening when thinking is off
+    let p_seed = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: true })
+    p_seed.seed_forced_opening("<tool_call>\n<function=read>\n")
+    let seed_in = std.bytes.Bytes.with_capacity(64u64)
+    seed_in.push_str("<parameter=path>\nstatus.txt\n</parameter>\n</function>\n")
+    seed_in.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+    let seed_calls: Vec<str> = []
+    p_seed.feed(seed_in.view_of()) { ch, sl =>
+        if ch is .ToolCallJson { seed_calls.push(std.text.from_utf8_lossy(sl)) }
+    }
+    p_seed.finish { ch, sl =>
+        if ch is .ToolCallJson { seed_calls.push(std.text.from_utf8_lossy(sl)) }
+    }
+    assert seed_calls.len() == 1u64
+    let .Some(sc) = parse_tool_call(seed_calls[0u64], []) else { assert false; return }
+    assert sc.name == "read"
+    assert sc.arguments_json == "{\"path\":\"status.txt\"}"
+}
+
+test "output parser steady-state token feed allocates zero heap memory" {
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: true, parse_tools: true })
+    let r_bytes: u64 = 0u64
+    let c_bytes: u64 = 0u64
+    feed_steady_zero_alloc(mut p, b"step1</th", b"ink>\nAns", b"wer!", mut r_bytes, mut c_bytes)
+    assert r_bytes == 5u64
+    assert c_bytes == 7u64
+}

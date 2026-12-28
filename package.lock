@@ -1,0 +1,71 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "grammar"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:62ced8317a82ccd9610ea776b6c606a7352218af53646b116c29fb937a2bc419"
+      path: "pkg/grammar"
+      allow_ffi: true
+      allow_callbacks: ["bg_abi_version", "bg_accept_and_fill_batch", "bg_accept_and_fill_batch_flags", "bg_accept_and_fill_batch_indexed", "bg_batch_fill_bitmask", "bg_compile_ebnf", "bg_compile_ebnf_ex", "bg_compile_json_schema", "bg_compile_json_schema_ex", "bg_compile_regex", "bg_compile_structural_tag", "bg_grammar_free", "bg_grammar_has_forks", "bg_grammar_inst_count", "bg_matcher_accept_bytes", "bg_matcher_accept_token", "bg_matcher_clone_reset", "bg_matcher_fill_bitmask", "bg_matcher_find_jump_forward", "bg_matcher_free", "bg_matcher_is_complete", "bg_matcher_is_terminated", "bg_matcher_new", "bg_matcher_new_ex", "bg_matcher_probe_token", "bg_matcher_reset", "bg_matcher_rollback", "bg_matcher_set_trigger", "bg_matcher_set_trigger_tokens", "bg_matcher_speculative_step", "bg_matcher_step", "bg_matcher_verify_draft", "bg_shadow_compare_step", "bg_vocab_free", "bg_vocab_last_error", "bg_vocab_logits_size", "bg_vocab_mask_words", "bg_vocab_new", "bg_vocab_new_ex", "bg_vocab_size"]
+    }
+    LockedDep {
+      name: "html"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95"
+      path: "pkg/http"
+      deps: ["html", "schedule", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "metrics"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:32be558b68eebd7826d9558f1eb4d9f741b4fca1af9483d607a76ce3924d52c8"
+      path: "pkg/metrics"
+    }
+    LockedDep {
+      name: "schedule"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
+      path: "pkg/schedule"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+  ]
+}

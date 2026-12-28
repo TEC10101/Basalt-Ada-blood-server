@@ -1,0 +1,239 @@
+namespace basalt_blood.pack
+
+pub const BASALT_MAGIC_LO: u32 = 0x4153_4142u32 // "BASA" little-endian
+pub const BASALT_MAGIC_HI: u32 = 0x464D_544Cu32 // "LTMF" little-endian
+pub const MODEL_VERSION_V2: u32 = 2u32
+pub const MODEL_VERSION_V3: u32 = 3u32
+pub const SECTION_ALIGN: u64 = 2_097_152u64     // 2 MiB
+pub const HEADER_BYTES: u64 = 65_536u64         // 64 KiB
+pub const TENSOR_ALIGN: u64 = 4_096u64          // 4 KiB
+pub const FILE_HEADER_SIZE: u64 = 64u64
+pub const SECTION_ENTRY_SIZE: u64 = 128u64
+pub const PART_ENTRY_SIZE: u64 = 40u64
+pub const MAX_SECTIONS: u32 = 511u32
+pub const MAX_PARTS: u8 = 99u8
+
+@derive(Copy, Eq, Show)
+pub enum PackError {
+    TruncatedHeader
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    TooManySections { count: u32 }
+    TooManyParts { count: u8 }
+    V2WithExtraParts
+    NonPrimaryPart { part: u8 }
+    TableOverflow
+    MisalignedSection { index: u32, offset: u64 }
+    SectionOutOfRange { index: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BasaltHeader {
+    pub version: u32
+    pub n_sections: u32
+    pub file_bytes: u64
+    pub part: u8
+    pub extra_parts: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct SectionInfo {
+    pub index: u32
+    pub name_offset: u64
+    pub name_len: u64
+    pub offset: u64
+    pub bytes: u64
+    pub part: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartInfo {
+    pub index: u8
+    pub bytes: u64
+}
+
+/// Validates and parses the 64-byte `.basalt` v2/v3 `FileHeader` and checks section table bounds.
+/// Strictly zero heap allocations (verifiable via `@budget(max_heap_allocs: 0)`).
+pub fn inspect_header(src: [u8]) -> BasaltHeader fails { PackError } {
+    if src.len() < FILE_HEADER_SIZE {
+        fail .TruncatedHeader
+    }
+    let r = std.bytes.Reader.new(src)
+    let .Some(m_lo) = r.u32_le() else { fail .TruncatedHeader }
+    let .Some(m_hi) = r.u32_le() else { fail .TruncatedHeader }
+    if m_lo != BASALT_MAGIC_LO || m_hi != BASALT_MAGIC_HI {
+        fail .BadMagic
+    }
+    let .Some(version) = r.u32_le() else { fail .TruncatedHeader }
+    if version != MODEL_VERSION_V2 && version != MODEL_VERSION_V3 {
+        fail .UnsupportedVersion { version }
+    }
+    let .Some(n_sections) = r.u32_le() else { fail .TruncatedHeader }
+    if n_sections > MAX_SECTIONS {
+        fail .TooManySections { count: n_sections }
+    }
+    let .Some(file_bytes) = r.u64_le() else { fail .TruncatedHeader }
+    let .Some(part) = r.u8() else { fail .TruncatedHeader }
+    let .Some(extra_parts) = r.u8() else { fail .TruncatedHeader }
+    if part != 0u8 {
+        fail .NonPrimaryPart { part }
+    }
+    if extra_parts > MAX_PARTS {
+        fail .TooManyParts { count: extra_parts }
+    }
+    if version == MODEL_VERSION_V2 && extra_parts != 0u8 {
+        fail .V2WithExtraParts
+    }
+    let table_end: u64 = FILE_HEADER_SIZE
+        + n_sections.to_u64() * SECTION_ENTRY_SIZE
+        + extra_parts.to_u64() * PART_ENTRY_SIZE
+    if table_end > HEADER_BYTES || table_end > src.len() {
+        fail .TableOverflow
+    }
+    BasaltHeader { version, n_sections, file_bytes, part, extra_parts }
+}
+
+/// Reads the `i`-th 128-byte `SectionEntry` directly from a borrowed `[u8]` header slice.
+/// Zero heap allocations.
+pub fn section_at(src: [u8], hdr: BasaltHeader, index: u32) -> Option<SectionInfo> {
+    if index >= hdr.n_sections {
+        return .None
+    }
+    let base: u64 = FILE_HEADER_SIZE + index.to_u64() * SECTION_ENTRY_SIZE
+    if base + SECTION_ENTRY_SIZE > src.len() {
+        return .None
+    }
+    let name_end: u64 = src.find_byte(base, base + 64u64, 0u8)
+    let name_len: u64 = name_end - base
+    let r = std.bytes.Reader.new(src[base + 64u64..base + SECTION_ENTRY_SIZE])
+    let .Some(offset) = r.u64_le() else { return .None }
+    let .Some(bytes) = r.u64_le() else { return .None }
+    // Skip 32-byte SHA-256
+    let .Some(_) = r.skip(32u64) else { return .None }
+    let .Some(part) = r.u8() else { return .None }
+    .Some(SectionInfo { index, name_offset: base, name_len, offset, bytes, part })
+}
+
+/// Validates every section entry in the header (2 MiB alignment, part bounds, non-overflow).
+/// Zero heap allocations.
+pub fn validate_sections(src: [u8], hdr: BasaltHeader) fails { PackError } {
+    for idx in 0u32..hdr.n_sections {
+        let .Some(sec) = section_at(src, hdr, idx) else {
+            fail .SectionOutOfRange { index: idx }
+        }
+        if sec.bytes > 0u64 && (sec.offset % SECTION_ALIGN) != 0u64 {
+            fail .MisalignedSection { index: idx, offset: sec.offset }
+        }
+        if sec.part > hdr.extra_parts {
+            fail .SectionOutOfRange { index: idx }
+        }
+        if sec.part == 0u8 && hdr.file_bytes > 0u64 {
+            let end = sec.offset.checked_add(sec.bytes) catch {
+                std.Overflow {} => fail .SectionOutOfRange { index: idx }
+            }
+            if end > hdr.file_bytes {
+                fail .SectionOutOfRange { index: idx }
+            }
+        }
+    }
+    for pidx in 0u8..hdr.extra_parts {
+        let .Some(pe) = part_entry_at(src, hdr, pidx) else {
+            fail .TableOverflow
+        }
+        if pe.bytes == 0u64 {
+            fail .TableOverflow
+        }
+    }
+}
+
+/// Zero-allocation lookup of a named section (`b"meta"`, `b"tokenizer/tokenizer.json"`, etc.).
+pub fn find_section(src: [u8], hdr: BasaltHeader, target_name: [u8]) -> Option<SectionInfo> {
+    for idx in 0u32..hdr.n_sections {
+        let .Some(sec) = section_at(src, hdr, idx) else { return .None }
+        if sec.name_len == target_name.len() {
+            let name_slice: [u8] = src[sec.name_offset..sec.name_offset + sec.name_len]
+            if name_slice.eq(target_name) {
+                return .Some(sec)
+            }
+        }
+    }
+    .None
+}
+
+/// Reads the `idx`-th 40-byte `PartEntry` (parts 2..N, after the section table). Zero heap allocs.
+pub fn part_entry_at(src: [u8], hdr: BasaltHeader, idx: u8) -> Option<PartInfo> {
+    if idx >= hdr.extra_parts {
+        return .None
+    }
+    let base: u64 = FILE_HEADER_SIZE
+        + hdr.n_sections.to_u64() * SECTION_ENTRY_SIZE
+        + idx.to_u64() * PART_ENTRY_SIZE
+    if base + PART_ENTRY_SIZE > src.len() {
+        return .None
+    }
+    let r = std.bytes.Reader.new(src[base..base + 8u64])
+    let .Some(bytes) = r.u64_le() else { return .None }
+    .Some(PartInfo { index: idx + 1u8, bytes })
+}
+
+/// Reads a single-part section's raw bytes from an already-mapped `.basalt` slice.
+pub fn section_slice(src: [u8], sec: SectionInfo) -> Option<[u8]> from { src } {
+    if sec.part != 0u8 {
+        return .None
+    }
+    let end = try sec.offset.checked_add(sec.bytes)
+    let .Ok(end_u64) = end else { return .None }
+    if end_u64 > src.len() {
+        return .None
+    }
+    .Some(src[sec.offset..end_u64])
+}
+
+/// Builds a synthetic valid `.basalt` v3 single-part header + payload for unit tests & fixtures.
+pub fn build_test_pack(section_name: str, payload: [u8]) -> Vec<u8> {
+    let total_size: u64 = SECTION_ALIGN + payload.len()
+    let b = std.bytes.Bytes.with_capacity(HEADER_BYTES + 256u64)
+    // FileHeader (64B)
+    b.push_u32_le(BASALT_MAGIC_LO)
+    b.push_u32_le(BASALT_MAGIC_HI)
+    b.push_u32_le(MODEL_VERSION_V3)
+    b.push_u32_le(1u32)
+    b.push_u64_le(total_size)
+    b.push_byte(0u8) // part
+    b.push_byte(0u8) // extra_parts
+    for _ in 0u64..38u64 {
+        b.push_byte(0u8) // reserved[6] + pack_id[32]
+    }
+    // SectionEntry (128B)
+    let nb: [u8] = section_name
+    let nlen: u64 = if nb.len() > 63u64 { 63u64 } else { nb.len() }
+    b.push_bytes(nb[0u64..nlen])
+    for _ in nlen..64u64 {
+        b.push_byte(0u8)
+    }
+    b.push_u64_le(SECTION_ALIGN)
+    b.push_u64_le(payload.len())
+    for _ in 0u64..48u64 {
+        b.push_byte(0u8) // sha256[32] + part[1] + reserved[15]
+    }
+    // Pad header only up to SECTION_ALIGN if small test, or keep full layout
+    b.resize(SECTION_ALIGN, 0u8)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Reads the `meta` JSON section from a `.basalt` file on disk via read-only mmap (`ReadMap`).
+pub fn read_pack_meta_json(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, PackError, std.Malformed } {
+    let rm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move rm) }
+    let bytes: [u8] = rm.view_of()
+    let hdr = inspect_header(bytes)?
+    validate_sections(bytes, hdr)?
+    let .Some(sec) = find_section(bytes, hdr, b"meta") else {
+        fail .SectionOutOfRange { index: 0u32 }
+    }
+    let .Some(meta_bytes) = section_slice(bytes, sec) else {
+        fail .SectionOutOfRange { index: sec.index }
+    }
+    std.text.from_utf8_slice(meta_bytes)?
+}

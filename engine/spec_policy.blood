@@ -1,0 +1,784 @@
+namespace basalt_blood.engine
+
+/// Pure-Blood port of `basalt::spec::DraftPolicy` and `basalt::spec::SuffixDrafter`
+/// (`include/basalt/spec/draft_policy.hpp`, `include/basalt/spec/suffix_drafter.hpp`).
+/// Learns per-window-size execution cost, neural confidence-bin acceptance rates, and
+/// n-gram prompt-lookup acceptance rates online so each decode round picks the window
+/// maximizing expected committed tokens/ms.
+pub const DRAFT_POLICY_MAX_T: u64 = 32u64
+priv const DRAFT_RESIDENT_ROW: f64 = 0.14
+priv const DRAFT_SCALE_ALPHA: f64 = 0.2
+priv const DRAFT_COST_ALPHA: f64 = 0.1
+priv const DRAFT_BASE_PRIOR: f64 = 3.0
+priv const DRAFT_STALE_ROUNDS: i64 = 64i64
+priv const DRAFT_PROBES: f64 = 3.0
+priv const DRAFT_LOOKUP_DECAY: f64 = 0.97
+priv const DRAFT_LOOKUP_PRIOR_N: f64 = 4.0
+priv const DRAFT_LOOKUP_MARGIN: f64 = 0.03
+priv const DRAFT_CHANCE_DECAY: f64 = 0.98
+priv const DRAFT_CHANCE_PRIOR_N: f64 = 10.0
+priv const DRAFT_PROBE_CHANCE: f64 = 0.85
+priv const DRAFT_ROUND_ALPHA: f64 = 0.2
+priv const DRAFT_PROBE_ROUNDS: i32 = 8i32
+priv const DRAFT_STRETCH: i32 = 64i32
+priv const DRAFT_PAUSE_FIRST: i32 = 16i32
+priv const DRAFT_PAUSE_MOST: i32 = 256i32
+priv const DRAFT_PLAIN_STALE: i64 = 512i64
+priv const DRAFT_PLAIN_SURE: f64 = 1.5
+
+@derive(Copy, Eq)
+pub enum DraftRoundKind {
+    Drafted
+    Plain
+    Transition
+}
+
+@derive(Copy, Eq)
+pub struct DraftPick {
+    pub lookup: bool
+    pub t: i32
+}
+
+pub struct DraftPolicy {
+    pub max_t: i32
+    pub timed: bool
+    shape: [f64; 33]
+    scale: f64
+    base_cost: [f64; 33]
+    base_n: [f64; 33]
+    seen: [i64; 33]
+    round: i64
+    ok: [f64; 4]
+    bad: [f64; 4]
+    c_ok: [f64; 9]
+    c_n: [f64; 9]
+    d_tok: f64
+    d_ms: f64
+    p_ms: f64
+    d_n: i32
+    p_n: i32
+    p_at: i64
+    regime_round: i64
+    drafting: bool
+    probing_plain: bool
+    left: i32
+    pause: i32
+}
+
+priv fn cpu_spilled_shape(t: u64) -> f64 {
+    if t == 0u64 { return 0.0 }
+    if t == 1u64 { return 1.0 }
+    if t == 2u64 { return 1.35 }
+    if t == 3u64 { return 1.7 }
+    if t == 4u64 { return 2.05 }
+    if t == 5u64 { return 2.45 }
+    if t == 6u64 { return 2.85 }
+    if t == 7u64 { return 3.25 }
+    if t == 8u64 { return 3.6 }
+    3.6 + 0.35 * (t - 8u64).to_f64()
+}
+
+priv fn chance_bin(chance: f32) -> u64 {
+    if chance < 0.3f32 { return 0u64 }
+    if chance < 0.5f32 { return 1u64 }
+    if chance < 0.7f32 { return 2u64 }
+    if chance < 0.8f32 { return 3u64 }
+    if chance < 0.9f32 { return 4u64 }
+    if chance < 0.95f32 { return 5u64 }
+    if chance < 0.98f32 { return 6u64 }
+    if chance < 0.995f32 { return 7u64 }
+    8u64
+}
+
+priv fn lookup_bucket(match_len: i32) -> u64 {
+    if match_len < 6i32 { return 0u64 }
+    if match_len < 12i32 { return 1u64 }
+    if match_len < 24i32 { return 2u64 }
+    3u64
+}
+
+priv fn lookup_prior_q(b: u64) -> f64 {
+    if b == 0u64 { return 0.75 }
+    if b == 1u64 { return 0.88 }
+    if b == 2u64 { return 0.93 }
+    0.96
+}
+
+priv fn clamp_t(t: i32) -> u64 {
+    if t <= 1i32 { return 1u64 }
+    if t >= 32i32 { return 32u64 }
+    t.to_u64()
+}
+
+pub fn DraftPolicy.new(max_t: i32, timed: bool, off_card_share: f64) -> DraftPolicy {
+    let clamped_max: i32 = if max_t < 1i32 { 1i32 } else if max_t > 32i32 { 32i32 } else { max_t }
+    let w_raw: f64 = off_card_share * 2.5
+    let w: f64 = if w_raw < 0.0 { 0.0 } else if w_raw > 1.0 { 1.0 } else { w_raw }
+    let shape: [f64; 33] = [0.0; 33]
+    shape[1u64] = 1.0
+    for t in 2u64..=32u64 {
+        let res: f64 = 1.0 + DRAFT_RESIDENT_ROW * (t - 1u64).to_f64()
+        shape[t] = (1.0 - w) * res + w * cpu_spilled_shape(t)
+    }
+    DraftPolicy {
+        max_t: clamped_max,
+        timed,
+        shape,
+        scale: 0.0,
+        base_cost: [0.0; 33],
+        base_n: [0.0; 33],
+        seen: [0i64; 33],
+        round: 0i64,
+        ok: [0.0; 4],
+        bad: [0.0; 4],
+        c_ok: [0.0; 9],
+        c_n: [0.0; 9],
+        d_tok: 0.0,
+        d_ms: 0.0,
+        p_ms: 0.0,
+        d_n: 0i32,
+        p_n: 0i32,
+        p_at: -1i64,
+        regime_round: 0i64,
+        drafting: true,
+        probing_plain: false,
+        left: 0i32,
+        pause: 0i32,
+    }
+}
+
+priv fn policy_recent(p: DraftPolicy, t: u64) -> bool {
+    p.base_n[t] > 0.0 && (p.round - p.seen[t]) <= DRAFT_STALE_ROUNDS
+}
+
+priv fn policy_unmeasured(p: DraftPolicy, t: u64) -> bool {
+    p.base_n[t] < (DRAFT_BASE_PRIOR + DRAFT_PROBES) || !policy_recent(p, t)
+}
+
+priv fn policy_base_from(p: DraftPolicy, t: u64, lately: bool) -> f64 {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let below: u64 = 0u64
+    for u in 1u64..=32u64 {
+        if u == t || p.base_n[u] <= 0.0 || (lately && !policy_recent(p, u)) {
+            continue
+        }
+        if u < t {
+            below = lo
+            lo = u
+        } else {
+            hi = u
+            break
+        }
+    }
+    if lo > 0u64 && hi > 0u64 {
+        return p.base_cost[lo] + (p.base_cost[hi] - p.base_cost[lo]) * (t - lo).to_f64() / (hi - lo).to_f64()
+    }
+    if lo > 0u64 && below > 0u64 {
+        let slope: f64 = (p.base_cost[lo] - p.base_cost[below]) / (lo - below).to_f64()
+        let pos_slope: f64 = if slope > 0.0 { slope } else { 0.0 }
+        return p.base_cost[lo] + pos_slope * (t - lo).to_f64()
+    }
+    if lo > 0u64 && p.shape[lo] > 0.0 {
+        return p.base_cost[lo] * p.shape[t] / p.shape[lo]
+    }
+    if hi > 0u64 && p.shape[hi] > 0.0 {
+        return p.base_cost[hi] * p.shape[t] / p.shape[hi]
+    }
+    -1.0
+}
+
+priv fn policy_base(p: DraftPolicy, t: u64) -> f64 {
+    if policy_recent(p, t) {
+        return p.base_cost[t]
+    }
+    let recent_est = policy_base_from(p, t, true)
+    if recent_est > 0.0 { return recent_est }
+    let any_est = policy_base_from(p, t, false)
+    if any_est > 0.0 { return any_est }
+    p.shape[t]
+}
+
+pub fn DraftPolicy.cost_ms(p: DraftPolicy, t_in: i32) -> f64 {
+    let t = clamp_t(t_in)
+    let sc: f64 = if p.scale > 0.0 { p.scale } else { 1.0 }
+    let b = policy_base(p, t)
+    let c = sc * b
+    if c > 0.000001 { c } else { 1.0 }
+}
+
+pub fn DraftPolicy.chance_rate(p: DraftPolicy, chance: f32) -> f64 {
+    let b = chance_bin(chance)
+    let cf: f64 = chance.to_f64()
+    let c: f64 = if cf < 0.0 { 0.0 } else if cf > 1.0 { 1.0 } else { cf }
+    (p.c_ok[b] + DRAFT_CHANCE_PRIOR_N * c) / (p.c_n[b] + DRAFT_CHANCE_PRIOR_N)
+}
+
+pub fn DraftPolicy.lookup_rate(p: DraftPolicy, match_len: i32) -> f64 {
+    let b = lookup_bucket(match_len)
+    let q0 = lookup_prior_q(b)
+    (p.ok[b] + DRAFT_LOOKUP_PRIOR_N * q0) / (p.ok[b] + p.bad[b] + DRAFT_LOOKUP_PRIOR_N)
+}
+
+priv fn drafter_expected_tokens(p: DraftPolicy, chance: [f32], t: i32) -> f64 {
+    let e: f64 = 1.0
+    let all: f64 = 1.0
+    let lim: u64 = if t > 1i32 { (t - 1i32).to_u64() } else { 0u64 }
+    let n: u64 = if lim <= chance.len() { lim } else { chance.len() }
+    for i in 0u64..n {
+        all = all * p.chance_rate(chance[i])
+        e = e + all
+    }
+    e
+}
+
+/// Picks the verify window width `T` (`1..=min(n+1, max_t)`) with the highest expected tokens/ms.
+pub fn DraftPolicy.window(p: DraftPolicy, chance: [f32], n_in: i32) -> i32 {
+    if n_in <= 0i32 || p.max_t <= 1i32 { return 1i32 }
+    let cap_avail: i32 = if n_in.to_u64() <= chance.len() { n_in } else { chance.len().to_i32() }
+    let most: i32 = if cap_avail + 1i32 < p.max_t { cap_avail + 1i32 } else { p.max_t }
+    if most <= 1i32 { return 1i32 }
+
+    let e: f64 = 1.0
+    let all: f64 = 1.0
+    let best: f64 = 1.0 / p.cost_ms(1i32)
+    let best_t: i32 = 1i32
+    for t in 2i32..=most {
+        let idx: u64 = (t - 2i32).to_u64()
+        all = all * p.chance_rate(chance[idx])
+        e = e + all
+        let rate: f64 = e / p.cost_ms(t)
+        if rate > best {
+            best = rate
+            best_t = t
+        }
+    }
+    if best_t < most && policy_unmeasured(p, (best_t + 1i32).to_u64()) {
+        let joint: f64 = 1.0
+        for i in 0i32..best_t {
+            joint = joint * p.chance_rate(chance[i.to_u64()])
+        }
+        if joint >= DRAFT_PROBE_CHANCE {
+            best_t += 1i32
+        }
+    }
+    best_t
+}
+
+/// Chooses between neural drafts (`chance[0..n_in)`) and a suffix-lookup proposal (`lookup_k`, `match_len`).
+pub fn DraftPolicy.choose_window(p: DraftPolicy, chance: [f32], n_in: i32, lookup_k: i32, match_len: i32) -> DraftPick {
+    let neural_t: i32 = p.window(chance, n_in)
+    if lookup_k <= 0i32 || p.max_t <= 1i32 {
+        return DraftPick { lookup: false, t: neural_t }
+    }
+    let neural_rate: f64 = drafter_expected_tokens(p, chance, neural_t) / p.cost_ms(neural_t)
+    let max_k: i32 = if lookup_k < p.max_t - 1i32 { lookup_k } else { p.max_t - 1i32 }
+    if max_k <= 0i32 {
+        return DraftPick { lookup: false, t: neural_t }
+    }
+    let q: f64 = p.lookup_rate(match_len)
+    let e: f64 = 1.0
+    let qi: f64 = 1.0
+    let best_rate: f64 = 0.0
+    let best_t: i32 = 0i32
+    for k in 1i32..=max_k {
+        qi = qi * q
+        e = e + qi
+        let r: f64 = e / p.cost_ms(k + 1i32)
+        if r > best_rate {
+            best_rate = r
+            best_t = k + 1i32
+        }
+    }
+    if best_t > 0i32 && best_rate > neural_rate * (1.0 + DRAFT_LOOKUP_MARGIN) {
+        return DraftPick { lookup: true, t: best_t }
+    }
+    let t_full: i32 = max_k + 1i32
+    if t_full > neural_t && policy_unmeasured(p, t_full.to_u64()) && q >= 0.85 {
+        return DraftPick { lookup: true, t: t_full }
+    }
+    DraftPick { lookup: false, t: neural_t }
+}
+
+pub fn DraftPolicy.observe_chances(mut p: DraftPolicy, chance: [f32], t_in: i32, accepted_in: i32) {
+    if t_in <= 1i32 { return }
+    let max_drafts: i32 = t_in - 1i32
+    let accepted: i32 = if accepted_in < 0i32 { 0i32 } else if accepted_in > max_drafts { max_drafts } else { accepted_in }
+    let tested_raw: i32 = if accepted + 1i32 < max_drafts { accepted + 1i32 } else { max_drafts }
+    let tested: u64 = if tested_raw.to_u64() <= chance.len() { tested_raw.to_u64() } else { chance.len() }
+    for i in 0u64..tested {
+        let b = chance_bin(chance[i])
+        let hit: f64 = if i < accepted.to_u64() { 1.0 } else { 0.0 }
+        p.c_ok[b] = DRAFT_CHANCE_DECAY * p.c_ok[b] + hit
+        p.c_n[b] = DRAFT_CHANCE_DECAY * p.c_n[b] + 1.0
+    }
+}
+
+pub fn DraftPolicy.observe_cost(mut p: DraftPolicy, t_in: i32, round_ms_in: f64) {
+    let t = clamp_t(t_in)
+    p.round += 1i64
+    let round_ms: f64 = if p.timed { round_ms_in } else { p.shape[t] }
+    if round_ms > 0.0 && round_ms == round_ms {
+        if p.scale <= 0.0 && p.shape[t] > 0.0 {
+            p.scale = round_ms / p.shape[t]
+        }
+        if !policy_recent(p, t) {
+            p.base_cost[t] = policy_base(p, t)
+            p.base_n[t] = DRAFT_BASE_PRIOR
+        }
+        if p.base_cost[t] > 0.0 {
+            p.scale = p.scale + DRAFT_SCALE_ALPHA * (round_ms / p.base_cost[t] - p.scale)
+        }
+        if p.scale > 0.0 {
+            let inv_n: f64 = 1.0 / (p.base_n[t] + 1.0)
+            let w: f64 = if DRAFT_COST_ALPHA > inv_n { DRAFT_COST_ALPHA } else { inv_n }
+            p.base_cost[t] = (1.0 - w) * p.base_cost[t] + w * (round_ms / p.scale)
+            p.base_n[t] = p.base_n[t] + 1.0
+            p.seen[t] = p.round
+        }
+    }
+}
+
+pub fn DraftPolicy.observe_window(mut p: DraftPolicy, chance: [f32], t: i32, accepted: i32, round_ms: f64) {
+    p.observe_chances(chance, t, accepted)
+    p.observe_cost(t, round_ms)
+}
+
+pub fn DraftPolicy.observe_lookup(mut p: DraftPolicy, t: i32, accepted: i32, match_len: i32, round_ms: f64) {
+    p.observe_cost(t, round_ms)
+    if match_len <= 0i32 || t <= 1i32 { return }
+    let b = lookup_bucket(match_len)
+    let acc_clamped: i32 = if accepted < 0i32 { 0i32 } else if accepted > t - 1i32 { t - 1i32 } else { accepted }
+    p.ok[b] = DRAFT_LOOKUP_DECAY * p.ok[b] + acc_clamped.to_f64()
+    let cut_short: f64 = if acc_clamped < t - 1i32 { 1.0 } else { 0.0 }
+    p.bad[b] = DRAFT_LOOKUP_DECAY * p.bad[b] + cut_short
+}
+
+pub fn DraftPolicy.draft_next(mut p: DraftPolicy) -> bool {
+    if !p.timed { return true }
+    p.regime_round += 1i64
+    if p.left > 0i32 {
+        p.left -= 1i32
+        return p.drafting
+    }
+    let d_known = p.d_n >= (DRAFT_PROBE_ROUNDS / 2i32)
+    let p_known = p.p_n >= (DRAFT_PROBE_ROUNDS / 2i32)
+    let d_rate: f64 = if p.d_ms > 0.0 { p.d_tok / p.d_ms } else { 0.0 }
+    let pl_rate: f64 = if p.p_ms > 0.0 { 1.0 / p.p_ms } else { 0.0 }
+    if !p.drafting && !p.probing_plain {
+        p.drafting = true
+        p.d_n = 0i32
+        p.left = DRAFT_PROBE_ROUNDS
+    } else if !d_known {
+        p.drafting = true
+        p.left = DRAFT_PROBE_ROUNDS
+    } else if !p_known || ((p.regime_round - p.p_at) > DRAFT_PLAIN_STALE && d_rate < DRAFT_PLAIN_SURE * pl_rate) {
+        p.drafting = false
+        p.probing_plain = true
+        p.p_n = 0i32
+        p.left = DRAFT_PROBE_ROUNDS
+    } else if d_rate >= pl_rate {
+        p.drafting = true
+        p.probing_plain = false
+        p.pause = 0i32
+        p.left = DRAFT_STRETCH
+    } else {
+        p.drafting = false
+        p.probing_plain = false
+        let next_pause: i32 = if p.pause == 0i32 { DRAFT_PAUSE_FIRST } else { p.pause * 2i32 }
+        p.pause = if next_pause < DRAFT_PAUSE_MOST { next_pause } else { DRAFT_PAUSE_MOST }
+        p.left = p.pause
+    }
+    if p.left > 0i32 { p.left -= 1i32 }
+    p.drafting
+}
+
+pub fn DraftPolicy.observe_round(mut p: DraftPolicy, kind: DraftRoundKind, t: i32, tokens: i32, round_ms: f64) {
+    if !p.timed || !(round_ms > 0.0) || !(round_ms == round_ms) { return }
+    match kind {
+        .Drafted => {
+            let tf: f64 = tokens.to_f64()
+            p.d_tok = if p.d_n == 0i32 { tf } else { p.d_tok + DRAFT_ROUND_ALPHA * (tf - p.d_tok) }
+            p.d_ms = if p.d_n == 0i32 { round_ms } else { p.d_ms + DRAFT_ROUND_ALPHA * (round_ms - p.d_ms) }
+            p.d_n += 1i32
+        }
+        .Plain => {
+            if t == 1i32 {
+                p.p_ms = if p.p_n == 0i32 { round_ms } else { p.p_ms + DRAFT_ROUND_ALPHA * (round_ms - p.p_ms) }
+                p.p_n += 1i32
+                p.p_at = p.regime_round
+            }
+        }
+        .Transition => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SuffixDrafter — zero-GPU trigram + 8-gram prompt-lookup drafter
+// ---------------------------------------------------------------------------
+
+pub const SUFFIX_LONG_ORDER: i32 = 8i32
+priv const SUFFIX_WAYS: u64 = 8u64
+priv const SUFFIX_MIN_MATCH: i32 = 3i32
+priv const SUFFIX_MAX_MATCH: i32 = 32i32
+priv const SUFFIX_FIRST_CAP: u64 = 8192u64
+priv const SUFFIX_MAX_CAP: u64 = 65_536u64
+priv const SUFFIX_LONG_BIT: u32 = 0x8000_0000u32
+priv const SUFFIX_IDX_MASK: u32 = 0x7FFF_FFFFu32
+
+@derive(Copy)
+priv struct SuffixSlot {
+    key: u64
+    pos: [u32; 8]
+    n: u8
+}
+
+priv fn empty_suffix_slot() -> SuffixSlot {
+    SuffixSlot { key: 0u64, pos: [0u32; 8], n: 0u8 }
+}
+
+@overflow(wrap)
+priv fn suffix_mix(x_in: u64) -> u64 {
+    let x: u64 = x_in ^ (x_in >> 33u64)
+    let x2: u64 = x * 0xFF51AFD7ED558CCDu64
+    let x3: u64 = x2 ^ (x2 >> 33u64)
+    let x4: u64 = x3 * 0xC4CEB9FE1A85EC53u64
+    x4 ^ (x4 >> 33u64)
+}
+
+@overflow(wrap)
+priv fn suffix_tri_key(a: i32, b: i32, c: i32) -> u64 {
+    let ua: u64 = a.to_u32().to_u64()
+    let ub: u64 = b.to_u32().to_u64()
+    let uc: u64 = c.to_u32().to_u64()
+    let h: u64 = (ua * 0x9E3779B97F4A7C15u64) ^ suffix_mix(ub + 0x632BE59BD9B4E019u64) ^ (uc << 1u64)
+    suffix_mix(h) | 1u64
+}
+
+@overflow(wrap)
+priv fn suffix_long_key(hist: [i32], end: u64) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15u64
+    for i in 0u64..8u64 {
+        let u: u64 = hist[end - i].to_u32().to_u64()
+        h = suffix_mix(h ^ u) + i
+    }
+    h | 1u64
+}
+
+pub struct SuffixDrafter {
+    hist: Vec<i32>
+    table: Vec<SuffixSlot>
+    long_tbl: Vec<SuffixSlot>
+    dirty: Vec<u32>
+    mask: u64
+    used_tri: u64
+    used_long: u64
+    pub last_match: i32
+    cursor_next: u64
+}
+
+pub fn SuffixDrafter.new() -> SuffixDrafter {
+    SuffixDrafter {
+        hist: Vec.with_capacity<i32>(4096u64),
+        table: Vec.filled<SuffixSlot>(SUFFIX_FIRST_CAP, empty_suffix_slot()),
+        long_tbl: Vec.filled<SuffixSlot>(SUFFIX_FIRST_CAP, empty_suffix_slot()),
+        dirty: Vec.with_capacity<u32>(2048u64),
+        mask: SUFFIX_FIRST_CAP - 1u64,
+        used_tri: 0u64,
+        used_long: 0u64,
+        last_match: 0i32,
+        cursor_next: 0u64,
+    }
+}
+
+priv fn suffix_len(s: SuffixDrafter) -> u64 {
+    s.hist.len()
+}
+
+pub fn SuffixDrafter.reset(mut s: SuffixDrafter) {
+    s.hist.clear()
+    let empty = empty_suffix_slot()
+    for i in 0u64..s.dirty.len() {
+        let d: u32 = s.dirty[i]
+        let idx: u64 = (d & SUFFIX_IDX_MASK).to_u64()
+        if (d & SUFFIX_LONG_BIT) != 0u32 {
+            if idx < s.long_tbl.len() { s.long_tbl[idx] = empty }
+        } else {
+            if idx < s.table.len() { s.table[idx] = empty }
+        }
+    }
+    s.dirty.clear()
+    s.used_tri = 0u64
+    s.used_long = 0u64
+    s.last_match = 0i32
+    s.cursor_next = 0u64
+}
+
+priv fn slot_push_pos(slot_in: SuffixSlot, end: u32) -> SuffixSlot {
+    let slot = slot_in
+    let w: u64 = SUFFIX_WAYS - 1u64
+    while w > 0u64 {
+        slot.pos[w] = slot.pos[w - 1u64]
+        w -= 1u64
+    }
+    slot.pos[0u64] = end
+    if slot.n.to_u64() < SUFFIX_WAYS {
+        slot.n = (slot.n.to_u64() + 1u64).to_u8()
+    }
+    slot
+}
+
+priv fn table_insert_pos(
+    mut tbl: Vec<SuffixSlot>,
+    mut dirty: Vec<u32>,
+    mask: u64,
+    key: u64,
+    end: u32,
+    is_long: bool,
+) -> bool {
+    let idx: u64 = key & mask
+    let probes: u64 = 0u64
+    while probes <= mask {
+        let cur = tbl[idx]
+        if cur.key == key {
+            tbl[idx] = slot_push_pos(cur, end)
+            return false
+        }
+        if cur.key == 0u64 {
+            let fresh = SuffixSlot { key, pos: [0u32; 8], n: 0u8 }
+            tbl[idx] = slot_push_pos(fresh, end)
+            let tag: u32 = if is_long { idx.to_u32() | SUFFIX_LONG_BIT } else { idx.to_u32() }
+            dirty.push(tag)
+            return true
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    false
+}
+
+priv fn table_copy_slot(
+    mut tbl: Vec<SuffixSlot>,
+    mut dirty: Vec<u32>,
+    mask: u64,
+    src: SuffixSlot,
+    is_long: bool,
+) -> bool {
+    let idx: u64 = src.key & mask
+    let probes: u64 = 0u64
+    while probes <= mask {
+        if tbl[idx].key == 0u64 || tbl[idx].key == src.key {
+            let was_empty = tbl[idx].key == 0u64
+            tbl[idx] = src
+            if was_empty {
+                let tag: u32 = if is_long { idx.to_u32() | SUFFIX_LONG_BIT } else { idx.to_u32() }
+                dirty.push(tag)
+            }
+            return was_empty
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    false
+}
+
+priv fn table_lookup_idx(tbl: [SuffixSlot], mask: u64, key: u64) -> Option<u64> {
+    if key == 0u64 || tbl.len() == 0u64 { return .None }
+    let idx: u64 = key & mask
+    let probes: u64 = 0u64
+    while probes <= mask {
+        let k: u64 = tbl[idx].key
+        if k == key { return .Some(idx) }
+        if k == 0u64 { return .None }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn suffix_grow(mut s: SuffixDrafter) {
+    let cur_cap: u64 = s.mask + 1u64
+    let doubled: u64 = cur_cap * 2u64
+    let new_cap: u64 = if doubled < SUFFIX_MAX_CAP { doubled } else { SUFFIX_MAX_CAP }
+    if new_cap == cur_cap { return }
+
+    let old_tri = std.mem.replace(mut s.table, Vec.filled<SuffixSlot>(new_cap, empty_suffix_slot()))
+    let old_long = std.mem.replace(mut s.long_tbl, Vec.filled<SuffixSlot>(new_cap, empty_suffix_slot()))
+    let old_dirty = std.mem.replace(mut s.dirty, Vec.with_capacity<u32>(s.dirty.len() + 64u64))
+    s.mask = new_cap - 1u64
+    s.used_tri = 0u64
+    s.used_long = 0u64
+
+    for i in 0u64..old_dirty.len() {
+        let d: u32 = old_dirty[i]
+        let idx: u64 = (d & SUFFIX_IDX_MASK).to_u64()
+        if (d & SUFFIX_LONG_BIT) != 0u32 {
+            if idx < old_long.len() && table_copy_slot(mut s.long_tbl, mut s.dirty, s.mask, old_long[idx], true) {
+                s.used_long += 1u64
+            }
+        } else {
+            if idx < old_tri.len() && table_copy_slot(mut s.table, mut s.dirty, s.mask, old_tri[idx], false) {
+                s.used_tri += 1u64
+            }
+        }
+    }
+}
+
+pub fn SuffixDrafter.append_one(mut s: SuffixDrafter, tok: i32) {
+    if s.cursor_next != 0u64 {
+        if s.cursor_next < s.hist.len() && s.hist[s.cursor_next] == tok {
+            s.cursor_next += 1u64
+        } else {
+            s.cursor_next = 0u64
+        }
+    }
+    s.hist.push(tok)
+    let n: u64 = s.hist.len()
+    if n < 3u64 { return }
+    let end: u64 = n - 1u64
+    let used_max: u64 = if s.used_tri > s.used_long { s.used_tri } else { s.used_long }
+    if used_max * 2u64 >= (s.mask + 1u64) && (s.mask + 1u64) < SUFFIX_MAX_CAP {
+        suffix_grow(mut s)
+    }
+    let tk: u64 = suffix_tri_key(s.hist[end - 2u64], s.hist[end - 1u64], s.hist[end])
+    if table_insert_pos(mut s.table, mut s.dirty, s.mask, tk, end.to_u32(), false) {
+        s.used_tri += 1u64
+    }
+    if n >= 8u64 {
+        let lk: u64 = suffix_long_key(s.hist.view_of(), end)
+        if table_insert_pos(mut s.long_tbl, mut s.dirty, s.mask, lk, end.to_u32(), true) {
+            s.used_long += 1u64
+        }
+    }
+}
+
+pub fn SuffixDrafter.append_slice(mut s: SuffixDrafter, tokens: [i32]) {
+    for i in 0u64..tokens.len() {
+        s.append_one(tokens[i])
+    }
+}
+
+/// Synchronizes history to `tokens`: extends incrementally if current history is a prefix, else rebuilds.
+pub fn SuffixDrafter.sync(mut s: SuffixDrafter, tokens: [i32]) {
+    let h: u64 = s.hist.len()
+    let is_prefix: bool = h <= tokens.len()
+    if is_prefix {
+        for i in 0u64..h {
+            if s.hist[i] != tokens[i] {
+                is_prefix = false
+                break
+            }
+        }
+    }
+    if !is_prefix {
+        s.reset()
+    }
+    s.last_match = 0i32
+    s.cursor_next = 0u64
+    let start: u64 = s.hist.len()
+    if tokens.len() > start {
+        s.append_slice(tokens[start..tokens.len()])
+    }
+}
+
+/// Proposes up to `max_k` continuation tokens into `out`; returns count (`0` = no match >= 3).
+/// Idempotent until the next `append_one` / `append_slice` / `sync`.
+pub fn SuffixDrafter.propose(mut s: SuffixDrafter, max_k: i32, mut out: [i32]) -> i32 {
+    s.last_match = 0i32
+    let n: u64 = s.hist.len()
+    if n < 4u64 || max_k <= 0i32 || out.len() == 0u64 { return 0i32 }
+    let cap: u64 = if max_k.to_u64() < out.len() { max_k.to_u64() } else { out.len() }
+    let cur: u64 = n - 1u64
+
+    // Fast path: follow active cursor while history keeps reproducing the matched source
+    if s.cursor_next != 0u64 && s.cursor_next <= cur {
+        let len: i32 = 0i32
+        while len < SUFFIX_MAX_MATCH {
+            let lu: u64 = len.to_u64()
+            if s.cursor_next <= lu { break }
+            if s.hist[s.cursor_next - 1u64 - lu] != s.hist[cur - lu] { break }
+            len += 1i32
+        }
+        if len >= SUFFIX_MIN_MATCH {
+            s.last_match = len
+            let k: u64 = 0u64
+            let q: u64 = s.cursor_next
+            while q <= cur && k < cap {
+                out[k] = s.hist[q]
+                k += 1u64
+                q += 1u64
+            }
+            return k.to_i32()
+        }
+        s.cursor_next = 0u64
+    }
+
+    let best_end: u64 = 0u64
+    let best_len: i32 = 0i32
+
+    // Search 8-gram table first (preserves older long quotes), then trigram table
+    if n >= 8u64 {
+        let lk: u64 = suffix_long_key(s.hist.view_of(), cur)
+        if table_lookup_idx(s.long_tbl.view_of(), s.mask, lk) is .Some(sidx) {
+            let sl = s.long_tbl[sidx]
+            let wn: u64 = if sl.n.to_u64() <= SUFFIX_WAYS { sl.n.to_u64() } else { SUFFIX_WAYS }
+            for w in 0u64..wn {
+                let p: u64 = sl.pos[w].to_u64()
+                if p >= cur { continue }
+                let len: i32 = 0i32
+                while len < SUFFIX_MAX_MATCH {
+                    let lu: u64 = len.to_u64()
+                    if lu > p { break }
+                    if s.hist[p - lu] != s.hist[cur - lu] { break }
+                    len += 1i32
+                }
+                if len > best_len {
+                    best_len = len
+                    best_end = p
+                }
+            }
+        }
+    }
+    let tk: u64 = suffix_tri_key(s.hist[cur - 2u64], s.hist[cur - 1u64], s.hist[cur])
+    if table_lookup_idx(s.table.view_of(), s.mask, tk) is .Some(sidx) {
+        let sl = s.table[sidx]
+        let wn: u64 = if sl.n.to_u64() <= SUFFIX_WAYS { sl.n.to_u64() } else { SUFFIX_WAYS }
+        for w in 0u64..wn {
+            let p: u64 = sl.pos[w].to_u64()
+            if p >= cur { continue }
+            let len: i32 = 0i32
+            while len < SUFFIX_MAX_MATCH {
+                let lu: u64 = len.to_u64()
+                if lu > p { break }
+                if s.hist[p - lu] != s.hist[cur - lu] { break }
+                len += 1i32
+            }
+            if len > best_len {
+                best_len = len
+                best_end = p
+            }
+        }
+    }
+
+    if best_len < SUFFIX_MIN_MATCH {
+        s.cursor_next = 0u64
+        return 0i32
+    }
+    s.last_match = best_len
+    s.cursor_next = best_end + 1u64
+    let k: u64 = 0u64
+    let q: u64 = best_end + 1u64
+    while q <= cur && k < cap {
+        out[k] = s.hist[q]
+        k += 1u64
+        q += 1u64
+    }
+    k.to_i32()
+}
+
+/// True when a long high-confidence lookup match fills the window and can skip launching the GPU drafter.
+pub fn suffix_replaces_launch(match_len: i32, proposals: i32, max_window: i32, policy_trusts: bool) -> bool {
+    if max_window < 2i32 || !policy_trusts { return false }
+    let fill_need: i32 = if max_window - 1i32 < SUFFIX_LONG_ORDER { max_window - 1i32 } else { SUFFIX_LONG_ORDER }
+    match_len >= (2i32 * SUFFIX_LONG_ORDER) && proposals >= fill_need
+}

@@ -1,0 +1,120 @@
+namespace basalt_blood.engine
+
+test "draft_policy_prefers_wide_window_for_high_conf" {
+    let p = DraftPolicy.new(8i32, true, 0.1)
+    let high_conf: [f32; 7] = [0.98f32, 0.96f32, 0.95f32, 0.94f32, 0.92f32, 0.90f32, 0.88f32]
+    let w = p.window(high_conf, 7i32)
+    assert(w >= 4i32)
+    assert(w <= 8i32)
+}
+
+test "draft_policy_narrows_for_low_conf" {
+    let p = DraftPolicy.new(8i32, true, 0.5)
+    let low_conf: [f32; 7] = [0.10f32, 0.10f32, 0.10f32, 0.10f32, 0.10f32, 0.10f32, 0.10f32]
+    let w = p.window(low_conf, 7i32)
+    assert(w == 1i32)
+}
+
+test "draft_policy_learns_cost_and_regime" {
+    let p = DraftPolicy.new(8i32, true, 0.15)
+    let conf: [f32; 7] = [0.95f32, 0.90f32, 0.85f32, 0.80f32, 0.70f32, 0.60f32, 0.50f32]
+    for _ in 0u64..8u64 {
+        let _ = p.draft_next()
+        p.observe_round(.Drafted, 6i32, 4i32, 22.0)
+        p.observe_window(conf, 6i32, 3i32, 22.0)
+    }
+    for _ in 0u64..8u64 {
+        let _ = p.draft_next()
+        p.observe_round(.Plain, 1i32, 1i32, 12.0)
+        p.observe_cost(1i32, 12.0)
+    }
+    let stay_on = p.draft_next()
+    assert(stay_on)
+    let w = p.window(conf, 7i32)
+    assert(w >= 3i32)
+}
+
+test "draft_policy_pauses_when_plain_wins" {
+    let p = DraftPolicy.new(8i32, true, 0.8)
+    for _ in 0u64..10u64 {
+        let _ = p.draft_next()
+        p.observe_round(.Drafted, 4i32, 1i32, 30.0)
+    }
+    for _ in 0u64..10u64 {
+        let _ = p.draft_next()
+        p.observe_round(.Plain, 1i32, 1i32, 10.0)
+    }
+    let paused_count: u64 = 0u64
+    for _ in 0u64..16u64 {
+        if !p.draft_next() { paused_count += 1u64 }
+    }
+    assert(paused_count > 0u64)
+}
+
+test "draft_policy_choose_window_picks_high_match_lookup" {
+    let p = DraftPolicy.new(8i32, true, 0.1)
+    let weak_neural: [f32; 7] = [0.55f32, 0.40f32, 0.30f32, 0.25f32, 0.20f32, 0.20f32, 0.20f32]
+    let pick = p.choose_window(weak_neural, 7i32, 7i32, 20i32)
+    assert(pick.lookup)
+    assert(pick.t >= 4i32)
+    p.observe_lookup(pick.t, pick.t - 1i32, 20i32, 16.0)
+    assert(p.lookup_rate(20i32) > 0.90)
+}
+
+test "suffix_drafter_quotes_prompt_and_tracks_cursor" {
+    let sfx = SuffixDrafter.new()
+    // Prompt contains a repeated 10-token phrase followed by continuation [50, 51, 52, 53]
+    let prompt: [i32; 20] = [
+        10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32, 17i32, 18i32, 19i32,
+        50i32, 51i32, 52i32, 53i32, 99i32,
+        10i32, 11i32, 12i32, 13i32, 14i32,
+    ]
+    sfx.sync(prompt)
+    let out: [i32; 8] = [0i32; 8]
+    let k1 = sfx.propose(7i32, mut out)
+    assert(k1 == 7i32)
+    assert(sfx.last_match == 5i32)
+    assert(out[0u64] == 15i32)
+    assert(out[1u64] == 16i32)
+    assert(out[5u64] == 50i32)
+
+    // Idempotent when called again without append
+    let out2: [i32; 8] = [0i32; 8]
+    let k2 = sfx.propose(7i32, mut out2)
+    assert(k2 == 7i32)
+    assert(out2[0u64] == 15i32)
+
+    // Advance via append_one: cursor continues seamlessly to [17, 18, 19, 50, ...]
+    sfx.append_one(15i32)
+    sfx.append_one(16i32)
+    let out3: [i32; 8] = [0i32; 8]
+    let k3 = sfx.propose(7i32, mut out3)
+    assert(k3 == 7i32)
+    assert(sfx.last_match == 7i32)
+    assert(out3[0u64] == 17i32)
+    assert(out3[3u64] == 50i32)
+    assert(out3[6u64] == 53i32)
+}
+
+test "suffix_drafter_incremental_sync_and_reset" {
+    let sfx = SuffixDrafter.new()
+    let a: [i32; 6] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32]
+    sfx.sync(a)
+    assert(suffix_len(sfx) == 6u64)
+    let b: [i32; 9] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 1i32, 2i32, 3i32]
+    sfx.sync(b)
+    assert(suffix_len(sfx) == 9u64)
+    let out: [i32; 4] = [0i32; 4]
+    let k = sfx.propose(3i32, mut out)
+    assert(k == 3i32)
+    assert(out[0u64] == 4i32)
+    assert(out[1u64] == 5i32)
+    assert(out[2u64] == 6i32)
+
+    // Divergent history resets cleanly
+    let c: [i32; 5] = [70i32, 71i32, 72i32, 73i32, 74i32]
+    sfx.sync(c)
+    assert(suffix_len(sfx) == 5u64)
+    let k_none = sfx.propose(3i32, mut out)
+    assert(k_none == 0i32)
+}

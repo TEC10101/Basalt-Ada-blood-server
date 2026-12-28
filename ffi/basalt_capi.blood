@@ -1,0 +1,1909 @@
+namespace basalt_blood.ffi
+
+pub const BASALT_CAPI_ABI_VERSION: u32 = 1u32
+
+// Status codes
+pub const BASALT_OK: i32 = 0i32
+pub const BASALT_ERR_INVALID_ARG: i32 = -1i32
+pub const BASALT_ERR_IO: i32 = -2i32
+pub const BASALT_ERR_UNSUPPORTED: i32 = -3i32
+pub const BASALT_ERR_REFUSED: i32 = -4i32
+pub const BASALT_ERR_CANCELLED: i32 = -5i32
+pub const BASALT_ERR_OOM: i32 = -6i32
+pub const BASALT_ERR_BUFFER_TOO_SMALL: i32 = -7i32
+pub const BASALT_ERR_INTERNAL: i32 = -8i32
+
+// Flags
+pub const BASALT_LOAD_AUTO_SPEC: u32 = 4u32
+pub const BASALT_LOAD_VRAM_RESERVE_GIVEN: u32 = 8u32
+pub const BASALT_CAP_DRAFTER: u32 = 4u32
+pub const BASALT_TRIM_RAM: u32 = 1u32
+pub const BASALT_TRIM_VRAM_SWEEP: u32 = 2u32
+pub const BASALT_SAMPLE_GREEDY: u32 = 1u32
+pub const BASALT_SAMPLE_DRAW_DRAFTS: u32 = 2u32
+pub const BASALT_DECODE_DRAWN_DRAFTS: u32 = 2u32
+pub const BASALT_DECODE_FIRST_CONT: u32 = 4u32
+pub const BASALT_DECODE_OUT_COLD: u32 = 1u32
+pub const BASALT_TOK_PARSE_SPECIAL: u32 = 1u32
+
+@derive(Copy)
+@repr(C)
+pub struct U64Cell {
+    pub value: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct I64Cell {
+    pub value: i64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct I32Cell {
+    pub value: i32
+}
+
+/// Byte-exact mirror of `BasaltLoadOpts` (1816 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltLoadOpts {
+    pub struct_size: u32
+    pub flags: u32
+    pub max_context: i64
+    pub kv_resident: i64
+    pub kv_floor: i64
+    pub resident_budget_bytes: u64
+    pub max_sessions: i32
+    pub spec: i32
+    pub vram_reserve_mib: i32
+    pub expert_cache: i32
+    pub pool_workers: i32
+    pub peer_reserve_mib: i32
+    pub draft_experts: i32
+    pub reserved0: i32
+    pub kv_format: [u8; 32]
+    pub gpu_spec: [u8; 64]
+    pub gpu_mode: [u8; 32]
+    pub gpu_share: [u8; 64]
+    pub ple_io: [u8; 16]
+    pub expert_profile: [u8; 512]
+    pub profile_dir: [u8; 512]
+    pub ablate_file: [u8; 512]
+}
+
+/// Byte-exact mirror of `BasaltModelDesc` (416 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltModelDesc {
+    pub struct_size: u32
+    pub capabilities: u32
+    pub n_layers: i64
+    pub n_embd: i64
+    pub n_vocab: i64
+    pub n_expert: i64
+    pub n_expert_used: i64
+    pub n_ff_exp: i64
+    pub n_expert_shared: i64
+    pub context_length: i64
+    pub max_context: i64
+    pub max_sessions: i32
+    pub max_window: i32
+    pub batch_rows: i32
+    pub reserved0: i32
+    pub arch: [u8; 64]
+    pub model_name: [u8; 128]
+    pub quant: [u8; 64]
+    pub chat_format: [u8; 64]
+}
+
+/// Byte-exact mirror of `BasaltVramStats` (80 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltVramStats {
+    pub struct_size: u32
+    pub device_index: i32
+    pub vram_free_bytes: u64
+    pub vram_total_bytes: u64
+    pub kv_mapped_bytes: u64
+    pub kv_unmapped_bytes: u64
+    pub expert_vram_bytes: u64
+    pub expert_vram_slots: i64
+    pub ram_total_bytes: u64
+    pub ram_available_bytes: u64
+    pub kv_ceiling_positions: i64
+}
+
+/// Byte-exact mirror of `BasaltSessionStats` (80 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltSessionStats {
+    pub struct_size: u32
+    pub max_window: i32
+    pub position: i64
+    pub max_context: i64
+    pub kv_mapped_bytes: u64
+    pub running_state_bytes: u64
+    pub expert_hits: i64
+    pub expert_lookups: i64
+    pub expert_offloaded: i64
+    pub expert_file_reads: i64
+    pub off_card_expert_share: f64
+}
+
+/// Byte-exact mirror of `BasaltSamplerParams` (128 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltSamplerParams {
+    pub struct_size: u32
+    pub flags: u32
+    pub seed: u64
+    pub counter: u64
+    pub top_k: i32
+    pub top_p: f32
+    pub min_p: f32
+    pub temperature: f32
+    pub think_temperature: f32
+    pub think_close_id: i32
+    pub think_close_seq: [i32; 4]
+    pub think_close_seq_n: i32
+    pub min_keep: i32
+    pub tfs_z: f32
+    pub typical_p: f32
+    pub top_a: f32
+    pub xtc_prob: f32
+    pub xtc_thresh: f32
+    pub dyna_low: f32
+    pub dyna_high: f32
+    pub dyna_exp: f32
+    pub smooth_factor: f32
+    pub smooth_curve: f32
+    pub penalty_last_n: i32
+    pub penalty_repeat: f32
+    pub penalty_freq: f32
+    pub penalty_present: f32
+}
+
+/// Byte-exact mirror of `BasaltPrefillOpts` (24 bytes) in `basalt_capi.h`.
+@derive(Copy)
+@repr(C)
+pub struct BasaltPrefillOpts {
+    pub struct_size: u32
+    pub flags: u32
+    pub total_tokens: i32
+    pub reserved0: i32
+    pub rows_after: i64
+}
+
+/// Byte-exact mirror of `BasaltDecodeOut` (40 bytes) in `basalt_capi.h`.
+@derive(Copy)
+@repr(C)
+pub struct BasaltDecodeOut {
+    pub struct_size: u32
+    pub n_accepted: i32
+    pub n_emitted: i32
+    pub tree_accepted: i32
+    pub grammar_resampled: i32
+    pub flags: u32
+    pub window_ms: f64
+    pub capture_ms: f64
+}
+
+/// Byte-exact mirror of `BasaltLogprobRow` (528 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltLogprobRow {
+    pub token_id: i32
+    pub token_logprob: f32
+    pub logsumexp: f32
+    pub top_count: i32
+    pub top_ids: [i32; 64]
+    pub top_logprobs: [f32; 64]
+}
+
+/// Byte-exact mirror of `BasaltVocabMeta` (216 bytes) in `basalt_capi.h`.
+@repr(C)
+pub struct BasaltVocabMeta {
+    pub struct_size: u32
+    pub vocab_size: i32
+    pub eos_count: i32
+    pub bos_id: i32
+    pub eos_ids: [i32; 8]
+    pub pad_id: i32
+    pub turn_token_id: i32
+    pub reply_role_token_id: i32
+    pub system_role_token_id: i32
+    pub image_pad_id: i32
+    pub video_pad_id: i32
+    pub think_open_id: i32
+    pub think_close_id: i32
+    pub has_chat_template: u32
+    pub chat_template_len: u32
+    pub chat_format: [u8; 64]
+    pub pretokenizer: [u8; 64]
+}
+
+/// Byte-exact mirror of `BasaltVisionInfo` (32 bytes) in `basalt_capi.h`.
+@derive(Copy)
+@repr(C)
+pub struct BasaltVisionInfo {
+    pub struct_size: u32
+    pub n_rows: i32
+    pub n_embd: i32
+    pub grid_nx: i32
+    pub grid_ny: i32
+    pub canvas_w: i32
+    pub canvas_h: i32
+    pub reserved0: i32
+}
+
+pub fn default_load_opts() -> BasaltLoadOpts {
+    BasaltLoadOpts {
+        struct_size: std.mem.size_of<BasaltLoadOpts>().to_u32(),
+        flags: 0u32,
+        max_context: 0i64,
+        kv_resident: 0i64,
+        kv_floor: 0i64,
+        resident_budget_bytes: 0u64,
+        max_sessions: 1i32,
+        spec: 0i32,
+        vram_reserve_mib: 0i32,
+        expert_cache: 0i32,
+        pool_workers: 0i32,
+        peer_reserve_mib: 0i32,
+        draft_experts: 0i32,
+        reserved0: 0i32,
+        kv_format: [0u8; 32],
+        gpu_spec: [0u8; 64],
+        gpu_mode: [0u8; 32],
+        gpu_share: [0u8; 64],
+        ple_io: [0u8; 16],
+        expert_profile: [0u8; 512],
+        profile_dir: [0u8; 512],
+        ablate_file: [0u8; 512],
+    }
+}
+
+pub fn empty_model_desc() -> BasaltModelDesc {
+    BasaltModelDesc {
+        struct_size: std.mem.size_of<BasaltModelDesc>().to_u32(),
+        capabilities: 0u32,
+        n_layers: 0i64,
+        n_embd: 0i64,
+        n_vocab: 0i64,
+        n_expert: 0i64,
+        n_expert_used: 0i64,
+        n_ff_exp: 0i64,
+        n_expert_shared: 0i64,
+        context_length: 0i64,
+        max_context: 0i64,
+        max_sessions: 0i32,
+        max_window: 0i32,
+        batch_rows: 0i32,
+        reserved0: 0i32,
+        arch: [0u8; 64],
+        model_name: [0u8; 128],
+        quant: [0u8; 64],
+        chat_format: [0u8; 64],
+    }
+}
+
+pub fn empty_vram_stats() -> BasaltVramStats {
+    BasaltVramStats {
+        struct_size: std.mem.size_of<BasaltVramStats>().to_u32(),
+        device_index: 0i32,
+        vram_free_bytes: 0u64,
+        vram_total_bytes: 0u64,
+        kv_mapped_bytes: 0u64,
+        kv_unmapped_bytes: 0u64,
+        expert_vram_bytes: 0u64,
+        expert_vram_slots: 0i64,
+        ram_total_bytes: 0u64,
+        ram_available_bytes: 0u64,
+        kv_ceiling_positions: -1i64,
+    }
+}
+
+pub fn empty_vocab_meta() -> BasaltVocabMeta {
+    BasaltVocabMeta {
+        struct_size: std.mem.size_of<BasaltVocabMeta>().to_u32(),
+        vocab_size: 0i32,
+        eos_count: 0i32,
+        bos_id: -1i32,
+        eos_ids: [-1i32; 8],
+        pad_id: -1i32,
+        turn_token_id: -1i32,
+        reply_role_token_id: -1i32,
+        system_role_token_id: -1i32,
+        image_pad_id: -1i32,
+        video_pad_id: -1i32,
+        think_open_id: -1i32,
+        think_close_id: -1i32,
+        has_chat_template: 0u32,
+        chat_template_len: 0u32,
+        chat_format: [0u8; 64],
+        pretokenizer: [0u8; 64],
+    }
+}
+
+pub fn empty_sampler_params() -> BasaltSamplerParams {
+    BasaltSamplerParams {
+        struct_size: std.mem.size_of<BasaltSamplerParams>().to_u32(),
+        flags: 0u32,
+        seed: 0u64,
+        counter: 0u64,
+        top_k: 20i32,
+        top_p: 0.95f32,
+        min_p: 0.0f32,
+        temperature: 1.0f32,
+        think_temperature: -1.0f32,
+        think_close_id: -1i32,
+        think_close_seq: [-1i32; 4],
+        think_close_seq_n: 0i32,
+        min_keep: 1i32,
+        tfs_z: 0.0f32,
+        typical_p: 0.0f32,
+        top_a: 0.0f32,
+        xtc_prob: 0.0f32,
+        xtc_thresh: 0.1f32,
+        dyna_low: 0.0f32,
+        dyna_high: 0.0f32,
+        dyna_exp: 1.0f32,
+        smooth_factor: 0.0f32,
+        smooth_curve: 1.0f32,
+        penalty_last_n: 0i32,
+        penalty_repeat: 1.0f32,
+        penalty_freq: 0.0f32,
+        penalty_present: 0.0f32,
+    }
+}
+
+pub fn empty_decode_out() -> BasaltDecodeOut {
+    BasaltDecodeOut {
+        struct_size: std.mem.size_of<BasaltDecodeOut>().to_u32(),
+        n_accepted: 0i32,
+        n_emitted: 0i32,
+        tree_accepted: -1i32,
+        grammar_resampled: 0i32,
+        flags: 0u32,
+        window_ms: 0.0,
+        capture_ms: 0.0,
+    }
+}
+
+/// Byte-exact mirror of `BasaltHwSample` (384 bytes) in `c_src/probe.c`.
+@repr(C)
+pub struct BasaltHwSampleRaw {
+    pub gpu_ok: u32
+    pub gpu_index: u32
+    pub gpu_util: u32
+    pub gpu_temp: u32
+    pub gpu_power_mw: u32
+    pub gpu_power_lim_mw: u32
+    pub gpu_sm_clock: u32
+    pub gpu_mem_clock: u32
+    pub pcie_gen: u32
+    pub pcie_gen_max: u32
+    pub pcie_width: u32
+    pub pcie_rx_kb: u32
+    pub pcie_tx_kb: u32
+    pub cuda_ver_raw: u32
+    pub gpu_mem_used: u64
+    pub gpu_mem_total: u64
+    pub ram_used: u64
+    pub ram_total: u64
+    pub cpu_pct_x10: u32
+    pub cpu_threads: u32
+    pub gpu_name: [u8; 96]
+    pub gpu_bus: [u8; 32]
+    pub driver_ver: [u8; 64]
+    pub cpu_name: [u8; 96]
+}
+
+pub fn empty_hw_sample_raw() -> BasaltHwSampleRaw {
+    BasaltHwSampleRaw {
+        gpu_ok: 0u32,
+        gpu_index: 0u32,
+        gpu_util: 0u32,
+        gpu_temp: 0u32,
+        gpu_power_mw: 0u32,
+        gpu_power_lim_mw: 0u32,
+        gpu_sm_clock: 0u32,
+        gpu_mem_clock: 0u32,
+        pcie_gen: 0u32,
+        pcie_gen_max: 0u32,
+        pcie_width: 0u32,
+        pcie_rx_kb: 0u32,
+        pcie_tx_kb: 0u32,
+        cuda_ver_raw: 0u32,
+        gpu_mem_used: 0u64,
+        gpu_mem_total: 0u64,
+        ram_used: 0u64,
+        ram_total: 0u64,
+        cpu_pct_x10: 0u32,
+        cpu_threads: 0u32,
+        gpu_name: [0u8; 96],
+        gpu_bus: [0u8; 32],
+        driver_ver: [0u8; 64],
+        cpu_name: [0u8; 96],
+    }
+}
+
+pub fn empty_session_stats() -> BasaltSessionStats {
+    BasaltSessionStats {
+        struct_size: std.mem.size_of<BasaltSessionStats>().to_u32(),
+        max_window: 0i32,
+        position: 0i64,
+        max_context: 0i64,
+        kv_mapped_bytes: 0u64,
+        running_state_bytes: 0u64,
+        expert_hits: 0i64,
+        expert_lookups: 0i64,
+        expert_offloaded: 0i64,
+        expert_file_reads: 0i64,
+        off_card_expert_share: 0.0,
+    }
+}
+
+/// Low-level dynamic loader, process RSS, and live hardware telemetry helper compiled from `c_src/platform_dl.c`.
+pub extern service BasaltDlSys {
+    fn dlopen(path: std.ffi.CStr) -> u64 = "basalt_dl_open"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "basalt_dl_sym"
+    fn dlclose(handle: u64) -> i32 = "basalt_dl_close"
+    fn rss_bytes() -> u64 = "basalt_dl_rss_bytes"
+    fn add_dll_dir(dir: std.ffi.CStr) -> i32 = "basalt_dl_add_dll_dir"
+    fn hw_sample(mut out: BasaltHwSampleRaw) -> i32 = "basalt_dl_hw_sample"
+}
+
+/// Dynamic `@indirect` bindings into `basalt_capi.dll` matching `basalt_capi.h` (ABI v1).
+pub extern service BasaltCapiIndirect {
+    @indirect fn abi_version(fp: u64) -> u32
+    @indirect fn engine_version(fp: u64) -> Option<std.ffi.CStr>
+    @indirect fn last_error(fp: u64) -> Option<std.ffi.CStr>
+    @indirect fn doctor_json(fp: u64, @ptr mut out_buf: [u8], out_cap: u64, mut out_len: U64Cell) -> i32
+
+    @indirect fn open_model(fp: u64, model_path: std.ffi.CStr, opts: BasaltLoadOpts, mut out_model: U64Cell) -> i32
+    @indirect fn close_model(fp: u64, model: u64)
+    @indirect fn model_desc(fp: u64, model: u64, mut out_desc: BasaltModelDesc) -> i32
+    @indirect fn trim_memory(fp: u64, model: u64, flags: u32, mut before_mib: I64Cell, mut after_mib: I64Cell) -> i32
+    @indirect fn vram_stats(fp: u64, model: u64, mut out_stats: BasaltVramStats) -> i32
+
+    @indirect fn session_create(fp: u64, model: u64, mut out_sess: U64Cell) -> i32
+    @indirect fn session_destroy(fp: u64, sess: u64)
+    @indirect fn session_reset(fp: u64, sess: u64) -> i32
+    @indirect fn session_park(fp: u64, sess: u64, flags: u32, mut out_park: U64Cell) -> i32
+    @indirect fn session_restore(fp: u64, sess: u64, park: u64) -> i32
+    @indirect fn park_release(fp: u64, park: u64)
+    @indirect fn session_stats(fp: u64, sess: u64, mut out_stats: BasaltSessionStats) -> i32
+
+    @indirect fn sampler_params_default(fp: u64, mut out_params: BasaltSamplerParams)
+    @indirect fn prefill_chunk(
+        fp: u64,
+        sess: u64,
+        @ptr tokens: [i32],
+        n_tokens: i32,
+        pos: i64,
+        opts: BasaltPrefillOpts,
+        progress_cb: u64,
+        user_data: u64,
+        mut cancel_flag: I32Cell,
+        mut out_processed: I32Cell,
+    ) -> i32
+    @indirect fn decode_window(
+        fp: u64,
+        sess: u64,
+        @ptr tokens: [i32],
+        n_tokens: i32,
+        pos: i64,
+        sampler: BasaltSamplerParams,
+        flags: u32,
+        @ptr mut out_row_tokens: [i32],
+        top_logprobs: i32,
+        out_logprobs_null: u64,
+        mut out_info: BasaltDecodeOut,
+    ) -> i32
+    @indirect fn session_set_grammar_mask(fp: u64, sess: u64, @ptr allow_mask: [u32], n_words: u64) -> i32
+    @indirect fn session_clear_grammar_mask(fp: u64, sess: u64, null_mask: u64, zero_words: u64) -> i32
+    @indirect fn session_draft_begin(fp: u64, sess: u64, anchor_token: i32, pos: i64, max_drafts: i32) -> i32
+    @indirect fn session_draft_end(
+        fp: u64,
+        sess: u64,
+        @ptr mut out_ids: [i32],
+        @ptr mut out_conf: [f32],
+        cap: i32,
+        mut out_count: I32Cell,
+    ) -> i32
+
+    @indirect fn tokenize(
+        fp: u64,
+        model: u64,
+        @ptr utf8: [u8],
+        utf8_len: u64,
+        flags: u32,
+        @ptr mut out_tokens: [i32],
+        out_cap: u64,
+        mut out_count: U64Cell,
+    ) -> i32
+    @indirect fn tokenize_size(
+        fp: u64,
+        model: u64,
+        @ptr utf8: [u8],
+        utf8_len: u64,
+        flags: u32,
+        null_out: u64,
+        zero_cap: u64,
+        mut out_count: U64Cell,
+    ) -> i32
+    @indirect fn detokenize_token(
+        fp: u64,
+        model: u64,
+        token_id: i32,
+        @ptr mut out_bytes: [u8],
+        out_cap: u64,
+        mut out_len: U64Cell,
+    ) -> i32
+    @indirect fn vocab_meta(fp: u64, model: u64, mut out_meta: BasaltVocabMeta) -> i32
+}
+
+pub struct CapiTable {
+    pub dll_handle: u64
+    pub fp_abi_version: u64
+    pub fp_engine_version: u64
+    pub fp_last_error: u64
+    pub fp_doctor_json: u64
+    pub fp_open_model: u64
+    pub fp_close_model: u64
+    pub fp_model_desc: u64
+    pub fp_trim_memory: u64
+    pub fp_vram_stats: u64
+    pub fp_session_create: u64
+    pub fp_session_destroy: u64
+    pub fp_session_reset: u64
+    pub fp_session_park: u64
+    pub fp_session_restore: u64
+    pub fp_park_release: u64
+    pub fp_session_stats: u64
+    pub fp_sampler_params_default: u64
+    pub fp_prefill_chunk: u64
+    pub fp_decode_window: u64
+    pub fp_session_set_grammar_mask: u64
+    pub fp_session_draft_begin: u64
+    pub fp_session_draft_end: u64
+    pub fp_tokenize: u64
+    pub fp_detokenize_token: u64
+    pub fp_vocab_meta: u64
+}
+
+pub struct CapiLoadError {
+    pub message: str
+}
+
+priv fn cstr_array_to_str(buf: [u8]) -> str {
+    let end: u64 = buf.find_byte(0u64, buf.len(), 0u8)
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+priv fn copy_str_into_fixed(src: str, mut dst: [u8]) {
+    let b: [u8] = src
+    let cap: u64 = if dst.len() > 0u64 { dst.len() - 1u64 } else { 0u64 }
+    let n: u64 = if b.len() < cap { b.len() } else { cap }
+    for i in 0u64..n {
+        dst[i] = b[i]
+    }
+    if dst.len() > 0u64 {
+        dst[n] = 0u8
+    }
+}
+
+/// Dynamically loads `basalt_capi.dll` (adding its directory to DLL search path for cuBLAS 13)
+/// and resolves all required ABI v1 function pointers.
+pub fn load_capi_table(dll_path: str) -> CapiTable needs { BasaltDlSys, BasaltCapiIndirect } fails { CapiLoadError } {
+    provide { std.mem.Arena } {
+        // Add DLL parent directory so sibling cublas64_13.dll / cublasLt64_13.dll resolve automatically
+        if (try std.path.parent(dll_path)).ok() is .Some(parent_dir) {
+            if (try std.ffi.CStr.from_str(parent_dir)).ok() is .Some(cdir) {
+                let _ = BasaltDlSys.add_dll_dir(cdir)
+            }
+        }
+        let cpath = std.ffi.CStr.from_str(dll_path) catch {
+            std.Malformed { .. } => fail CapiLoadError { message: "invalid NUL byte in dll path" }
+        }
+        let h = BasaltDlSys.dlopen(cpath)
+        if h == 0u64 {
+            fail CapiLoadError { message: "failed to LoadLibrary('$dll_path')" }
+        }
+        let tbl = CapiTable {
+            dll_handle: h,
+            fp_abi_version: BasaltDlSys.dlsym(h, c"basalt_capi_abi_version"),
+            fp_engine_version: BasaltDlSys.dlsym(h, c"basalt_capi_engine_version"),
+            fp_last_error: BasaltDlSys.dlsym(h, c"basalt_last_error"),
+            fp_doctor_json: BasaltDlSys.dlsym(h, c"basalt_doctor_json"),
+            fp_open_model: BasaltDlSys.dlsym(h, c"basalt_open_model"),
+            fp_close_model: BasaltDlSys.dlsym(h, c"basalt_close_model"),
+            fp_model_desc: BasaltDlSys.dlsym(h, c"basalt_model_desc"),
+            fp_trim_memory: BasaltDlSys.dlsym(h, c"basalt_trim_memory"),
+            fp_vram_stats: BasaltDlSys.dlsym(h, c"basalt_vram_stats"),
+            fp_session_create: BasaltDlSys.dlsym(h, c"basalt_session_create"),
+            fp_session_destroy: BasaltDlSys.dlsym(h, c"basalt_session_destroy"),
+            fp_session_reset: BasaltDlSys.dlsym(h, c"basalt_session_reset"),
+            fp_session_park: BasaltDlSys.dlsym(h, c"basalt_session_park"),
+            fp_session_restore: BasaltDlSys.dlsym(h, c"basalt_session_restore"),
+            fp_park_release: BasaltDlSys.dlsym(h, c"basalt_park_release"),
+            fp_session_stats: BasaltDlSys.dlsym(h, c"basalt_session_stats"),
+            fp_sampler_params_default: BasaltDlSys.dlsym(h, c"basalt_sampler_params_default"),
+            fp_prefill_chunk: BasaltDlSys.dlsym(h, c"basalt_prefill_chunk"),
+            fp_decode_window: BasaltDlSys.dlsym(h, c"basalt_decode_window"),
+            fp_session_set_grammar_mask: BasaltDlSys.dlsym(h, c"basalt_session_set_grammar_mask"),
+            fp_session_draft_begin: BasaltDlSys.dlsym(h, c"basalt_session_draft_begin"),
+            fp_session_draft_end: BasaltDlSys.dlsym(h, c"basalt_session_draft_end"),
+            fp_tokenize: BasaltDlSys.dlsym(h, c"basalt_tokenize"),
+            fp_detokenize_token: BasaltDlSys.dlsym(h, c"basalt_detokenize_token"),
+            fp_vocab_meta: BasaltDlSys.dlsym(h, c"basalt_vocab_meta"),
+        }
+        if tbl.fp_abi_version == 0u64
+            || tbl.fp_open_model == 0u64
+            || tbl.fp_close_model == 0u64
+            || tbl.fp_model_desc == 0u64
+            || tbl.fp_session_create == 0u64
+            || tbl.fp_session_destroy == 0u64
+            || tbl.fp_session_reset == 0u64
+            || tbl.fp_prefill_chunk == 0u64
+            || tbl.fp_decode_window == 0u64
+            || tbl.fp_tokenize == 0u64
+            || tbl.fp_detokenize_token == 0u64
+            || tbl.fp_vocab_meta == 0u64
+        {
+            let _ = BasaltDlSys.dlclose(h)
+            fail CapiLoadError { message: "basalt_capi.dll is missing required ABI v1 symbols" }
+        }
+        let ver = BasaltCapiIndirect.abi_version(tbl.fp_abi_version)
+        if ver != BASALT_CAPI_ABI_VERSION {
+            let _ = BasaltDlSys.dlclose(h)
+            fail CapiLoadError { message: "basalt_capi ABI version mismatch: got $ver, expected $BASALT_CAPI_ABI_VERSION" }
+        }
+        tbl
+    }
+}
+
+priv fn capi_last_err_str(tbl: CapiTable) -> str needs { BasaltCapiIndirect } {
+    if tbl.fp_last_error == 0u64 { return "unknown basalt_capi error" }
+    match BasaltCapiIndirect.last_error(tbl.fp_last_error) {
+        .Some(cs) => cs.to_str() ?? "non-utf8 basalt_capi error"
+        .None => "unknown basalt_capi error"
+    }
+}
+
+pub struct LiveConfig {
+    pub dll_path: str
+    pub model_path: str
+    pub max_context: i64 = 32_768i64
+    pub kv_format: str = "int8"
+    pub ple_io: str = "direct"
+    pub expert_cache: i32 = 0i32
+    pub vram_reserve_mib: i32 = 0i32
+    pub max_sessions: i32 = 1i32
+    pub spec: i32 = 0i32
+    pub resident_experts: bool = true
+    pub resident_budget_gib: u64 = 0u64
+}
+
+priv const MAX_PREFIX_CHECKPOINTS: u64 = 6u64
+priv const MIN_CHECKPOINT_TOKENS: u64 = 16u64
+
+priv struct ParkCheckpoint {
+    park_h: u64
+    tokens: Vec<i32>
+    last_used_seq: u64
+}
+
+priv struct LiveFlight {
+    id: u64
+    pos: i64
+    next_input_token: i32
+    has_next_input: bool
+    first_window: bool
+    prompt_tokens: u32
+    reused_tokens: u32
+    completion_tokens: u32
+    max_tokens: u32
+    sampler: BasaltSamplerParams
+    cancelled: bool
+    prompt_ms: f64
+    decode_start_ns: u64
+    utf8_carry: std.bytes.Bytes
+    grammar_sess: Option<basalt_blood.engine.GrammarSession>
+    mask_buf: Vec<u32>
+    draft_ids: [i32; 32]
+    draft_conf: [f32; 32]
+    n_draft: i32
+    drafter_before: bool
+    drafter_after: bool
+    pending_eos: bool
+    forced_after_think: str
+    drafts_offered: u64
+    drafts_accepted: u64
+    draft_windows: u64
+}
+
+priv struct LiveState {
+    tbl: CapiTable
+    model_h: u64
+    sess_h: u64
+    desc: BasaltModelDesc
+    vocab: BasaltVocabMeta
+    max_window: i32
+    tok_think_open: i32
+    tok_think_close: i32
+    tok_call_open: i32
+    tok_call_close: i32
+    uses_control_marks: bool
+    draft_policy: basalt_blood.engine.DraftPolicy
+    sfx: basalt_blood.engine.SuffixDrafter
+    live_tokens: Vec<i32>
+    live_valid: bool
+    checkpoints: Vec<ParkCheckpoint>
+    checkpoint_seq: u64
+    fallback_model_id: str
+    kv_format: str
+    grammar_vocab_h: u64
+    next_flight_id: u64
+    active: Option<LiveFlight>
+    tok_scratch: Vec<i32>
+    detok_buf: [u8; 256]
+}
+
+priv fn is_eos_token(vocab: BasaltVocabMeta, tok: i32) -> bool {
+    let n: u64 = if vocab.eos_count < 0i32 { 0u64 } else if vocab.eos_count > 8i32 { 8u64 } else { vocab.eos_count.to_u64() }
+    for i in 0u64..n {
+        if vocab.eos_ids[i] == tok { return true }
+    }
+    if vocab.turn_token_id >= 0i32 && tok == vocab.turn_token_id {
+        return true
+    }
+    false
+}
+
+/// Checks how many leading bytes of `buf` form complete valid UTF-8 code points.
+priv fn complete_utf8_prefix(buf: [u8]) -> u64 {
+    let n: u64 = buf.len()
+    if n == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = buf[i]
+        let need: u64 = if b0 < 0x80u8 {
+            1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64 // invalid byte: emit via lossy decode rather than stalling
+        }
+        if i + need > n {
+            break
+        }
+        i += need
+    }
+    i
+}
+
+priv fn model_id_from_path(path: str) -> str {
+    let b: [u8] = path
+    let start: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == '/' || b[i] == '\\' {
+            start = i + 1u64
+        }
+    }
+    let name: str = if start < b.len() { std.text.from_utf8_lossy(b[start..b.len()]) } else { path.clone() }
+    if name.ends_with(".basalt") && name.len() > 7u64 {
+        let nb: [u8] = name
+        std.text.from_utf8_lossy(nb[0u64..(nb.len() - 7u64)])
+    } else {
+        name
+    }
+}
+
+priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { BasaltDlSys, BasaltCapiIndirect } fails { CapiLoadError } {
+    let tbl = load_capi_table(cfg.dll_path)?
+    let opts = default_load_opts()
+    opts.max_context = cfg.max_context
+    opts.max_sessions = if cfg.max_sessions <= 0i32 { 1i32 } else { cfg.max_sessions }
+    opts.expert_cache = cfg.expert_cache
+    opts.vram_reserve_mib = cfg.vram_reserve_mib
+    if cfg.vram_reserve_mib > 0i32 {
+        opts.flags = opts.flags | BASALT_LOAD_VRAM_RESERVE_GIVEN
+    }
+    if cfg.spec == 0i32 {
+        opts.flags = opts.flags | BASALT_LOAD_AUTO_SPEC
+        opts.spec = 0i32
+    } else {
+        opts.spec = cfg.spec
+    }
+    if cfg.resident_experts {
+        if cfg.resident_budget_gib > 0u64 {
+            opts.resident_budget_bytes = cfg.resident_budget_gib * 1024u64 * 1024u64 * 1024u64
+        } else {
+            let hw = empty_hw_sample_raw()
+            let avail: u64 = if BasaltDlSys.hw_sample(mut hw) == 0i32 && hw.ram_total > hw.ram_used {
+                hw.ram_total - hw.ram_used
+            } else {
+                0u64
+            }
+            let reserve_ram: u64 = 6u64 * 1024u64 * 1024u64 * 1024u64
+            if avail > reserve_ram {
+                opts.resident_budget_bytes = avail - reserve_ram
+            }
+        }
+    }
+    if !cfg.kv_format.is_empty() {
+        copy_str_into_fixed(cfg.kv_format, mut opts.kv_format)
+    }
+    if !cfg.ple_io.is_empty() {
+        copy_str_into_fixed(cfg.ple_io, mut opts.ple_io)
+    }
+
+    let model_cell = U64Cell { value: 0u64 }
+    let rc_open: i32 = provide { std.mem.Arena } {
+        let cm = std.ffi.CStr.from_str(cfg.model_path) catch {
+            std.Malformed { .. } => {
+                let _ = BasaltDlSys.dlclose(tbl.dll_handle)
+                fail CapiLoadError { message: "invalid NUL in model path" }
+            }
+        }
+        BasaltCapiIndirect.open_model(tbl.fp_open_model, cm, opts, mut model_cell)
+    }
+    if rc_open != BASALT_OK || model_cell.value == 0u64 {
+        let err = capi_last_err_str(tbl)
+        let _ = BasaltDlSys.dlclose(tbl.dll_handle)
+        fail CapiLoadError { message: "basalt_open_model failed ($rc_open): $err" }
+    }
+
+    let desc = empty_model_desc()
+    let _ = BasaltCapiIndirect.model_desc(tbl.fp_model_desc, model_cell.value, mut desc)
+    let vocab = empty_vocab_meta()
+    let _ = BasaltCapiIndirect.vocab_meta(tbl.fp_vocab_meta, model_cell.value, mut vocab)
+
+    let sess_cell = U64Cell { value: 0u64 }
+    let rc_sess = BasaltCapiIndirect.session_create(tbl.fp_session_create, model_cell.value, mut sess_cell)
+    if rc_sess != BASALT_OK || sess_cell.value == 0u64 {
+        let err = capi_last_err_str(tbl)
+        BasaltCapiIndirect.close_model(tbl.fp_close_model, model_cell.value)
+        let _ = BasaltDlSys.dlclose(tbl.dll_handle)
+        fail CapiLoadError { message: "basalt_session_create failed ($rc_sess): $err" }
+    }
+
+    let ss0 = empty_session_stats()
+    if tbl.fp_session_stats != 0u64 {
+        let _ = BasaltCapiIndirect.session_stats(tbl.fp_session_stats, sess_cell.value, mut ss0)
+    }
+    let mw_raw: i32 = if ss0.max_window > 0i32 {
+        ss0.max_window
+    } else if desc.max_window > 0i32 {
+        desc.max_window
+    } else {
+        1i32
+    }
+    let max_window: i32 = if mw_raw > 32i32 { 32i32 } else { mw_raw }
+    let off_card: f64 = if ss0.off_card_expert_share >= 0.0 && ss0.off_card_expert_share <= 1.0 {
+        ss0.off_card_expert_share
+    } else {
+        0.5
+    }
+    let draft_policy = basalt_blood.engine.DraftPolicy.new(max_window, true, off_card)
+    let tok_think_open = resolve_single_special_token(tbl, model_cell.value, b"<think>")
+    let tok_think_close = resolve_single_special_token(tbl, model_cell.value, b"</think>")
+    let tok_call_open = resolve_single_special_token(tbl, model_cell.value, b"<tool_call>")
+    let tok_call_close = resolve_single_special_token(tbl, model_cell.value, b"</tool_call>")
+    let uses_control_marks: bool = tok_think_open >= 0i32
+        && tok_think_close >= 0i32
+        && tok_call_open >= 0i32
+        && tok_call_close >= 0i32
+
+    std.sync.Mutex.new(LiveState {
+        tbl,
+        model_h: model_cell.value,
+        sess_h: sess_cell.value,
+        desc,
+        vocab,
+        max_window,
+        tok_think_open,
+        tok_think_close,
+        tok_call_open,
+        tok_call_close,
+        uses_control_marks,
+        draft_policy,
+        sfx: basalt_blood.engine.SuffixDrafter.new(),
+        live_tokens: Vec.with_capacity<i32>(4096u64),
+        live_valid: false,
+        checkpoints: Vec.with_capacity<ParkCheckpoint>(MAX_PREFIX_CHECKPOINTS),
+        checkpoint_seq: 1u64,
+        fallback_model_id: model_id_from_path(cfg.model_path),
+        kv_format: if cfg.kv_format.is_empty() { "int8" } else { cfg.kv_format.clone() },
+        grammar_vocab_h: 0u64,
+        next_flight_id: 1u64,
+        active: .None,
+        tok_scratch: Vec.with_capacity<i32>(4096u64),
+        detok_buf: [0u8; 256],
+    })
+}
+
+priv fn release_all_checkpoints(mut st: LiveState) needs { BasaltCapiIndirect } {
+    if st.tbl.fp_park_release != 0u64 {
+        for i in 0u64..st.checkpoints.len() {
+            let ph = st.checkpoints[i].park_h
+            if ph != 0u64 {
+                BasaltCapiIndirect.park_release(st.tbl.fp_park_release, ph)
+            }
+        }
+    }
+    st.checkpoints.clear()
+}
+
+priv fn tokens_prefix_match(saved: [i32], prompt: [i32], max_len: u64) -> bool {
+    let n = saved.len()
+    if n == 0u64 || n > max_len || n > prompt.len() { return false }
+    for i in 0u64..n {
+        if saved[i] != prompt[i] { return false }
+    }
+    true
+}
+
+priv fn tokens_exact_eq(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn maybe_park_checkpoint(mut st: LiveState) needs { BasaltCapiIndirect } {
+    if !st.live_valid || st.live_tokens.len() < MIN_CHECKPOINT_TOKENS { return }
+    if st.tbl.fp_session_park == 0u64 || st.tbl.fp_session_restore == 0u64 || st.tbl.fp_park_release == 0u64 {
+        return
+    }
+    // Deduplicate: if an identical token sequence is already parked, just bump its LRU seq
+    for i in 0u64..st.checkpoints.len() {
+        if tokens_exact_eq(st.checkpoints[i].tokens.view_of(), st.live_tokens.view_of()) {
+            st.checkpoint_seq += 1u64
+            st.checkpoints[i].last_used_seq = st.checkpoint_seq
+            return
+        }
+    }
+    let park_cell = U64Cell { value: 0u64 }
+    let rc = BasaltCapiIndirect.session_park(st.tbl.fp_session_park, st.sess_h, 0u32, mut park_cell)
+    if rc != BASALT_OK || park_cell.value == 0u64 {
+        return
+    }
+    let snap: Vec<i32> = Vec.with_capacity<i32>(st.live_tokens.len())
+    for i in 0u64..st.live_tokens.len() {
+        snap.push(st.live_tokens[i])
+    }
+    st.checkpoint_seq += 1u64
+    let entry = ParkCheckpoint {
+        park_h: park_cell.value,
+        tokens: move snap,
+        last_used_seq: st.checkpoint_seq,
+    }
+    if st.checkpoints.len() < MAX_PREFIX_CHECKPOINTS {
+        st.checkpoints.push(move entry)
+    } else {
+        let victim: u64 = 0u64
+        let oldest: u64 = st.checkpoints[0u64].last_used_seq
+        for i in 1u64..st.checkpoints.len() {
+            if st.checkpoints[i].last_used_seq < oldest {
+                oldest = st.checkpoints[i].last_used_seq
+                victim = i
+            }
+        }
+        let old_h = st.checkpoints[victim].park_h
+        if old_h != 0u64 {
+            BasaltCapiIndirect.park_release(st.tbl.fp_park_release, old_h)
+        }
+        let _ = std.mem.replace(mut st.checkpoints[victim], move entry)
+    }
+}
+
+priv fn close_live_state(mut st: LiveState) needs { BasaltDlSys, BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    if st.active is .Some(fl) {
+        if fl.grammar_sess is .Some(gs) {
+            gs.close()
+        }
+    }
+    release_all_checkpoints(mut st)
+    if st.grammar_vocab_h != 0u64 {
+        basalt_blood.engine.free_grammar_vocab(st.grammar_vocab_h)
+        st.grammar_vocab_h = 0u64
+    }
+    if st.sess_h != 0u64 {
+        BasaltCapiIndirect.session_destroy(st.tbl.fp_session_destroy, st.sess_h)
+        st.sess_h = 0u64
+    }
+    if st.model_h != 0u64 {
+        BasaltCapiIndirect.close_model(st.tbl.fp_close_model, st.model_h)
+        st.model_h = 0u64
+    }
+    if st.tbl.dll_handle != 0u64 {
+        let _ = BasaltDlSys.dlclose(st.tbl.dll_handle)
+        st.tbl.dll_handle = 0u64
+    }
+}
+
+priv fn ensure_grammar_vocab(mut st: LiveState) -> u64 needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    if st.grammar_vocab_h != 0u64 { return st.grammar_vocab_h }
+    let vs: i32 = st.vocab.vocab_size
+    if vs <= 0i32 { return 0u64 }
+    let n_u64: u64 = vs.to_u64()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(n_u64 + 1u64)
+    let data = std.bytes.Bytes.with_capacity(n_u64 * 6u64)
+    offsets.push(0u32)
+    let len_cell = U64Cell { value: 0u64 }
+    for tid in 0i32..vs {
+        len_cell.value = 0u64
+        let rc = BasaltCapiIndirect.detokenize_token(
+            st.tbl.fp_detokenize_token,
+            st.model_h,
+            tid,
+            mut st.detok_buf,
+            256u64,
+            mut len_cell,
+        )
+        if rc == BASALT_OK && len_cell.value > 0u64 && len_cell.value <= 256u64 {
+            data.push_bytes(st.detok_buf[0u64..len_cell.value])
+        }
+        offsets.push(data.len().to_u32())
+    }
+    let stops: Vec<u32> = []
+    let eos_n: u64 = if st.vocab.eos_count > 8i32 { 8u64 } else if st.vocab.eos_count > 0i32 { st.vocab.eos_count.to_u64() } else { 0u64 }
+    for i in 0u64..eos_n {
+        if st.vocab.eos_ids[i] >= 0i32 {
+            stops.push(st.vocab.eos_ids[i].to_u32())
+        }
+    }
+    let vh = basalt_blood.engine.BgGrammarSys.vocab_new(offsets, data, stops, 0u32)
+    st.grammar_vocab_h = vh
+    vh
+}
+
+priv fn resolve_single_special_token(tbl: CapiTable, model_h: u64, tag: [u8]) -> i32 needs { BasaltCapiIndirect } {
+    let out_buf: [i32; 4] = [-1i32; 4]
+    let cnt = U64Cell { value: 0u64 }
+    let rc = BasaltCapiIndirect.tokenize(
+        tbl.fp_tokenize,
+        model_h,
+        tag,
+        tag.len(),
+        BASALT_TOK_PARSE_SPECIAL,
+        mut out_buf,
+        4u64,
+        mut cnt,
+    )
+    if rc == BASALT_OK && cnt.value == 1u64 && out_buf[0u64] >= 0i32 {
+        out_buf[0u64]
+    } else {
+        -1i32
+    }
+}
+
+priv fn tokenize_append(
+    tbl: CapiTable,
+    model_h: u64,
+    text: [u8],
+    parse_special: bool,
+    mut dst: Vec<i32>,
+) -> i32 needs { BasaltCapiIndirect } {
+    if text.len() == 0u64 { return BASALT_OK }
+    let flags: u32 = if parse_special { BASALT_TOK_PARSE_SPECIAL } else { 0u32 }
+    let cnt_cell = U64Cell { value: 0u64 }
+    let rc_sz = BasaltCapiIndirect.tokenize_size(
+        tbl.fp_tokenize,
+        model_h,
+        text,
+        text.len(),
+        flags,
+        0u64,
+        0u64,
+        mut cnt_cell,
+    )
+    if rc_sz != BASALT_OK && rc_sz != BASALT_ERR_BUFFER_TOO_SMALL {
+        return rc_sz
+    }
+    let n_seg: u64 = cnt_cell.value
+    if n_seg == 0u64 { return BASALT_OK }
+    let seg_toks: Vec<i32> = Vec.filled(n_seg, 0i32)
+    let rc_tok = BasaltCapiIndirect.tokenize(
+        tbl.fp_tokenize,
+        model_h,
+        text,
+        text.len(),
+        flags,
+        mut seg_toks,
+        n_seg,
+        mut cnt_cell,
+    )
+    if rc_tok != BASALT_OK {
+        return rc_tok
+    }
+    let keep = if cnt_cell.value < n_seg { cnt_cell.value } else { n_seg }
+    for i in 0u64..keep {
+        dst.push(seg_toks[i])
+    }
+    BASALT_OK
+}
+
+priv fn append_detok_bytes(mut st: LiveState, mut fl: LiveFlight, tok: i32) needs { BasaltCapiIndirect } {
+    if st.uses_control_marks {
+        if tok == st.tok_think_open {
+            fl.utf8_carry.push_bytes(basalt_blood.engine.CTRL_MARK_THINK_OPEN)
+            return
+        }
+        if tok == st.tok_think_close {
+            fl.utf8_carry.push_bytes(basalt_blood.engine.CTRL_MARK_THINK_CLOSE)
+            return
+        }
+        if tok == st.tok_call_open {
+            fl.utf8_carry.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_OPEN)
+            return
+        }
+        if tok == st.tok_call_close {
+            fl.utf8_carry.push_bytes(basalt_blood.engine.CTRL_MARK_CALL_CLOSE)
+            return
+        }
+    }
+    let dlen = U64Cell { value: 0u64 }
+    let rc_d = BasaltCapiIndirect.detokenize_token(
+        st.tbl.fp_detokenize_token,
+        st.model_h,
+        tok,
+        mut st.detok_buf,
+        256u64,
+        mut dlen,
+    )
+    if rc_d == BASALT_OK && dlen.value > 0u64 && dlen.value <= 256u64 {
+        fl.utf8_carry.push_bytes(st.detok_buf[0u64..dlen.value])
+    }
+}
+
+priv fn drain_utf8_carry(mut fl: LiveFlight) -> str {
+    let ready: u64 = complete_utf8_prefix(fl.utf8_carry.view_of())
+    if ready > 0u64 {
+        let s = std.text.from_utf8_lossy(fl.utf8_carry.view_range(0u64, ready))
+        fl.utf8_carry.consume(ready)
+        s
+    } else {
+        ""
+    }
+}
+
+priv fn build_done_event(st: LiveState, fl: LiveFlight, reason: str) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect } {
+    let dt_ms: f64 = (std.perf.now_ns() - fl.decode_start_ns).to_f64() / 1_000_000.0
+    let ss = empty_session_stats()
+    if st.tbl.fp_session_stats != 0u64 {
+        let _ = BasaltCapiIndirect.session_stats(st.tbl.fp_session_stats, st.sess_h, mut ss)
+    }
+    basalt_blood.engine.StepEvent.Done {
+        finish_reason: reason.clone(),
+        prompt_tokens: fl.prompt_tokens,
+        completion_tokens: fl.completion_tokens,
+        prompt_ms: fl.prompt_ms,
+        decode_ms: dt_ms,
+        reused_tokens: fl.reused_tokens,
+        expert_hits: ss.expert_hits,
+        expert_lookups: ss.expert_lookups,
+        expert_offloaded: ss.expert_offloaded,
+        expert_file_reads: ss.expert_file_reads,
+        drafts_offered: fl.drafts_offered,
+        drafts_accepted: fl.drafts_accepted,
+        draft_windows: fl.draft_windows,
+    }
+}
+
+priv fn close_live_mutex(move st_mtx: std.sync.Mutex<LiveState>) needs { BasaltDlSys, BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let st = std.sync.Mutex.into_inner(move st_mtx)
+    close_live_state(mut st)
+}
+
+/// Live zero-IPC `Engine` layer backed by `basalt_capi.dll` (Boundary A).
+pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { BasaltDlSys, BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } fails { CapiLoadError } {
+    let state: std.sync.Mutex<LiveState> = open_live_state(cfg)?
+    defer close_live_mutex(move state)
+
+    fn info() -> basalt_blood.engine.ModelInfo {
+        state.with { st =>
+            let vs = empty_vram_stats()
+            if st.tbl.fp_vram_stats != 0u64 {
+                let _ = BasaltCapiIndirect.vram_stats(st.tbl.fp_vram_stats, st.model_h, mut vs)
+            }
+            let vram_used_b: u64 = if vs.vram_total_bytes >= vs.vram_free_bytes {
+                vs.vram_total_bytes - vs.vram_free_bytes
+            } else {
+                0u64
+            }
+            let vram_used: u64 = vram_used_b / (1024u64 * 1024u64)
+            let vram_total: u64 = vs.vram_total_bytes / (1024u64 * 1024u64)
+            let rss_mib: u64 = BasaltDlSys.rss_bytes() / (1024u64 * 1024u64)
+            let raw_name = cstr_array_to_str(st.desc.model_name)
+            let model_id = if raw_name.is_empty() { st.fallback_model_id.clone() } else { raw_name }
+            let nl: u64 = if st.desc.n_layers > 0i64 { st.desc.n_layers.to_u64() } else { 0u64 }
+            let ne: u64 = if st.desc.n_expert > 0i64 { st.desc.n_expert.to_u64() } else { 0u64 }
+            let neu: u64 = if st.desc.n_expert_used > 0i64 { st.desc.n_expert_used.to_u64() } else { 0u64 }
+            let exp_slots: u64 = if vs.expert_vram_slots > 0i64 { vs.expert_vram_slots.to_u64() } else { 0u64 }
+            let exp_total: u64 = nl * ne
+            basalt_blood.engine.ModelInfo {
+                model_id,
+                arch: cstr_array_to_str(st.desc.arch),
+                chat_format: cstr_array_to_str(st.desc.chat_format),
+                backend_name: "basalt-blood-capi",
+                n_layers: nl,
+                n_embd: if st.desc.n_embd > 0i64 { st.desc.n_embd.to_u64() } else { 0u64 },
+                n_vocab: if st.desc.n_vocab > 0i64 { st.desc.n_vocab.to_u64() } else { 0u64 },
+                context_length: if st.desc.max_context > 0i64 { st.desc.max_context.to_u64() } else { 0u64 },
+                loaded: st.model_h != 0u64,
+                vram_used_mib: vram_used,
+                vram_total_mib: vram_total,
+                ram_used_mib: rss_mib,
+                quant: cstr_array_to_str(st.desc.quant),
+                kv_format: st.kv_format.clone(),
+                n_expert: ne,
+                n_expert_used: neu,
+                expert_slots: exp_slots,
+                expert_total: exp_total,
+                vram_used_bytes: vram_used_b,
+                vram_total_bytes: vs.vram_total_bytes,
+                kv_mapped_bytes: vs.kv_mapped_bytes,
+                expert_vram_bytes: vs.expert_vram_bytes,
+                ram_total_bytes: vs.ram_total_bytes,
+                ram_available_bytes: vs.ram_available_bytes,
+                max_window: if st.max_window > 0i32 { st.max_window.to_u32() } else { 1u32 },
+                uses_control_marks: st.uses_control_marks,
+            }
+        }
+    }
+
+    fn start(req: basalt_blood.engine.GenRequest) -> u64 fails { basalt_blood.engine.EngineError } {
+        state.with { mut st =>
+            if st.active is .Some(_) {
+                fail basalt_blood.engine.EngineError { kind: .Busy, message: "session busy with active request" }
+            }
+
+            // 1. Tokenize prompt directly in-process via basalt_tokenize (segment-by-segment when provided)
+            st.tok_scratch.clear()
+            if req.prompt_segments.len() > 0u64 {
+                for seg in req.prompt_segments {
+                    let sbytes: [u8] = seg.text
+                    let rc_seg = tokenize_append(st.tbl, st.model_h, sbytes, seg.allow_special, mut st.tok_scratch)
+                    if rc_seg != BASALT_OK {
+                        fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                    }
+                }
+            } else {
+                let pbytes: [u8] = req.prompt
+                let rc_all = tokenize_append(st.tbl, st.model_h, pbytes, true, mut st.tok_scratch)
+                if rc_all != BASALT_OK {
+                    fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                }
+            }
+            let n_tok: u64 = st.tok_scratch.len()
+            if n_tok == 0u64 {
+                fail basalt_blood.engine.EngineError { kind: .InvalidRequest, message: "empty tokenized prompt" }
+            }
+
+            // 2. Multi-turn KV + recurrent-state prefix reuse (live continuation or parked checkpoint)
+            let t0 = std.perf.now_ns()
+            let prefill_n: u64 = if n_tok > 1u64 { n_tok - 1u64 } else { 0u64 }
+            let live_match_len: u64 = if st.live_valid
+                && tokens_prefix_match(st.live_tokens.view_of(), st.tok_scratch.view_of(), prefill_n)
+            {
+                st.live_tokens.len()
+            } else {
+                0u64
+            }
+
+            let best_cp_idx: Option<u64> = .None
+            let best_cp_len: u64 = 0u64
+            if st.tbl.fp_session_restore != 0u64 {
+                for i in 0u64..st.checkpoints.len() {
+                    let clen = st.checkpoints[i].tokens.len()
+                    if clen > best_cp_len
+                        && tokens_prefix_match(st.checkpoints[i].tokens.view_of(), st.tok_scratch.view_of(), prefill_n)
+                    {
+                        best_cp_len = clen
+                        best_cp_idx = .Some(i)
+                    }
+                }
+            }
+
+            let resume_pos: u64 = 0u64
+            if best_cp_len > live_match_len && best_cp_idx is .Some(ci) {
+                let ph = st.checkpoints[ci].park_h
+                let rc_res = BasaltCapiIndirect.session_restore(st.tbl.fp_session_restore, st.sess_h, ph)
+                if rc_res == BASALT_OK {
+                    st.checkpoint_seq += 1u64
+                    st.checkpoints[ci].last_used_seq = st.checkpoint_seq
+                    st.live_tokens.clear()
+                    for j in 0u64..st.checkpoints[ci].tokens.len() {
+                        st.live_tokens.push(st.checkpoints[ci].tokens[j])
+                    }
+                    st.live_valid = true
+                    resume_pos = best_cp_len
+                } else {
+                    let rc_rst = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h)
+                    if rc_rst != BASALT_OK {
+                        st.live_valid = false
+                        fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                    }
+                    st.live_tokens.clear()
+                    st.live_valid = true
+                    resume_pos = 0u64
+                }
+            } else if live_match_len > 0u64 {
+                resume_pos = live_match_len
+            } else {
+                let rc_rst = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h)
+                if rc_rst != BASALT_OK {
+                    st.live_valid = false
+                    fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                }
+                st.live_tokens.clear()
+                st.live_valid = true
+                resume_pos = 0u64
+            }
+
+            // 3. Delta-prefill tokens[resume_pos..prefill_n); keep final token as row 0 of first decode_window!
+            let delta_n: u64 = if prefill_n > resume_pos { prefill_n - resume_pos } else { 0u64 }
+            if delta_n > 0u64 {
+                let popts = BasaltPrefillOpts {
+                    struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
+                    flags: 0u32,
+                    total_tokens: delta_n.to_i32(),
+                    reserved0: 0i32,
+                    rows_after: -1i64,
+                }
+                let cancel = I32Cell { value: 0i32 }
+                let processed = I32Cell { value: 0i32 }
+                let rc_pf = BasaltCapiIndirect.prefill_chunk(
+                    st.tbl.fp_prefill_chunk,
+                    st.sess_h,
+                    st.tok_scratch.view_of()[resume_pos..prefill_n],
+                    delta_n.to_i32(),
+                    resume_pos.to_i64(),
+                    popts,
+                    0u64,
+                    0u64,
+                    mut cancel,
+                    mut processed,
+                )
+                if rc_pf != BASALT_OK {
+                    st.live_valid = false
+                    fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                }
+                for j in resume_pos..prefill_n {
+                    st.live_tokens.push(st.tok_scratch[j])
+                }
+                maybe_park_checkpoint(mut st)
+            } else if resume_pos > 0u64 {
+                let popts = BasaltPrefillOpts {
+                    struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
+                    flags: 0u32,
+                    total_tokens: 0i32,
+                    reserved0: 0i32,
+                    rows_after: -1i64,
+                }
+                let cancel = I32Cell { value: 0i32 }
+                let processed = I32Cell { value: 0i32 }
+                let empty_tok: [i32; 1] = [0i32]
+                let _ = BasaltCapiIndirect.prefill_chunk(
+                    st.tbl.fp_prefill_chunk,
+                    st.sess_h,
+                    empty_tok,
+                    0i32,
+                    resume_pos.to_i64(),
+                    popts,
+                    0u64,
+                    0u64,
+                    mut cancel,
+                    mut processed,
+                )
+            }
+            let prompt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+
+            // Sync prompt-lookup SuffixDrafter with full prompt (incremental if prefix matches)
+            st.sfx.sync(st.tok_scratch.view_of()[0u64..n_tok])
+
+            // 4. Build sampler params
+            let sp = empty_sampler_params()
+            if st.tbl.fp_sampler_params_default != 0u64 {
+                BasaltCapiIndirect.sampler_params_default(st.tbl.fp_sampler_params_default, mut sp)
+            }
+            sp.temperature = req.sampling.temperature
+            let user_seed_given: bool = req.sampling.seed != 0u64
+            if req.sampling.temperature <= 0.0f32 {
+                sp.flags = sp.flags | BASALT_SAMPLE_GREEDY
+                sp.seed = req.sampling.seed
+            } else {
+                sp.seed = if user_seed_given { req.sampling.seed } else { std.perf.now_ns() }
+                if !user_seed_given {
+                    sp.flags = sp.flags | BASALT_SAMPLE_DRAW_DRAFTS
+                }
+            }
+            sp.top_p = req.sampling.top_p
+            sp.top_k = req.sampling.top_k
+            sp.min_p = req.sampling.min_p
+            sp.penalty_repeat = req.sampling.repeat_penalty
+            sp.penalty_freq = req.sampling.frequency_penalty
+            sp.penalty_present = req.sampling.presence_penalty
+            if req.sampling.repeat_penalty != 1.0f32 || req.sampling.frequency_penalty != 0.0f32 || req.sampling.presence_penalty != 0.0f32 {
+                sp.penalty_last_n = 64i32
+            }
+
+            // 5. Optional pkg/grammar constrained decoding
+            let gs_opt: Option<basalt_blood.engine.GrammarSession> = match req.grammar {
+                .None => .None
+                _ => {
+                    let vh = ensure_grammar_vocab(mut st)
+                    basalt_blood.engine.GrammarSession.compile(vh, req.grammar)
+                }
+            }
+            let mask_words: u64 = match gs_opt {
+                .Some(gs) => gs.mask_words.to_u64()
+                .None => 0u64
+            }
+            let mask_buf: Vec<u32> = if mask_words > 0u64 { Vec.filled<u32>(mask_words, 0u32) } else { [] }
+
+            let fid = st.next_flight_id
+            st.next_flight_id += 1u64
+            let last_tok: i32 = st.tok_scratch[n_tok - 1u64]
+            let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
+            st.active = .Some(LiveFlight {
+                id: fid,
+                pos: prefill_n.to_i64(),
+                next_input_token: last_tok,
+                has_next_input: true,
+                first_window: true,
+                prompt_tokens: n_tok.to_u32(),
+                reused_tokens: resume_pos.to_u32(),
+                completion_tokens: 0u32,
+                max_tokens: max_t,
+                sampler: sp,
+                cancelled: false,
+                prompt_ms,
+                decode_start_ns: std.perf.now_ns(),
+                utf8_carry: std.bytes.Bytes.with_capacity(64u64),
+                grammar_sess: gs_opt,
+                mask_buf,
+                draft_ids: [0i32; 32],
+                draft_conf: [0.0f32; 32],
+                n_draft: 0i32,
+                drafter_before: false,
+                drafter_after: false,
+                pending_eos: false,
+                forced_after_think: req.forced_after_think.clone(),
+                drafts_offered: 0u64,
+                drafts_accepted: 0u64,
+                draft_windows: 0u64,
+            })
+            fid
+        }
+    }
+
+    fn next_step(handle: u64) -> basalt_blood.engine.StepEvent {
+        state.with { mut st =>
+            let .Some(fl) = std.mem.take(mut st.active) else {
+                return .Failed { message: "no active generation flight" }
+            }
+            if fl.id != handle {
+                st.active = .Some(move fl)
+                return .Failed { message: "flight handle mismatch" }
+            }
+
+            let ctx_full: bool = st.desc.max_context > 0i64 && fl.pos >= st.desc.max_context
+            if fl.cancelled || fl.pending_eos || fl.completion_tokens >= fl.max_tokens || !fl.has_next_input || ctx_full {
+                let reason = if fl.cancelled || fl.pending_eos {
+                    "stop"
+                } else if fl.completion_tokens >= fl.max_tokens || ctx_full {
+                    "length"
+                } else {
+                    "stop"
+                }
+                if !fl.cancelled && st.live_valid {
+                    maybe_park_checkpoint(mut st)
+                }
+                let res = build_done_event(st, fl, reason)
+                st.active = .Some(move fl)
+                return res
+            }
+
+            let has_grammar: bool = fl.grammar_sess is .Some(_)
+            let can_spec: bool = !has_grammar && st.max_window > 1i32
+            let can_neural_draft: bool = can_spec
+                && st.tbl.fp_session_draft_begin != 0u64
+                && st.tbl.fp_session_draft_end != 0u64
+
+            // Select verify window width T: DFlash2 neural drafts vs SuffixDrafter prompt lookup
+            let sfx_buf: [i32; 32] = [0i32; 32]
+            let from_sfx: bool = false
+            let sfx_match: i32 = 0i32
+            let win_t: i32 = 1i32
+            if can_spec && !fl.first_window {
+                let max_dr: i32 = st.max_window - 1i32
+                let is_tree: bool = fl.n_draft > 0i32 && fl.draft_conf[0u64] > 1.5f32
+                let sfx_k: i32 = st.sfx.propose(max_dr, mut sfx_buf)
+                sfx_match = st.sfx.last_match
+                let allow_override: bool = sfx_match >= basalt_blood.engine.SUFFIX_LONG_ORDER
+                    && (is_tree || fl.n_draft == 0i32 || fl.draft_conf[0u64] < 0.85f32)
+                let usable_sfx: bool = sfx_k > 0i32
+                    && (fl.n_draft == 0i32 || sfx_buf[0u64] == fl.draft_ids[0u64] || allow_override)
+                if usable_sfx {
+                    let pick = st.draft_policy.choose_window(fl.draft_conf, fl.n_draft, sfx_k, sfx_match)
+                    if pick.lookup {
+                        from_sfx = true
+                        win_t = pick.t
+                    } else if is_tree {
+                        win_t = fl.n_draft + 1i32
+                    } else {
+                        win_t = pick.t
+                    }
+                } else if fl.n_draft > 0i32 {
+                    win_t = if is_tree {
+                        fl.n_draft + 1i32
+                    } else {
+                        st.draft_policy.window(fl.draft_conf, fl.n_draft)
+                    }
+                }
+            }
+            if win_t > st.max_window { win_t = st.max_window }
+            if win_t > 32i32 { win_t = 32i32 }
+            let rem_tokens: i64 = (fl.max_tokens - fl.completion_tokens).to_i64()
+            if rem_tokens < win_t.to_i64() { win_t = if rem_tokens > 1i64 { rem_tokens.to_i32() } else { 1i32 } }
+            if st.desc.max_context > 0i64 {
+                let rem_ctx: i64 = st.desc.max_context - fl.pos
+                if rem_ctx < win_t.to_i64() { win_t = if rem_ctx > 1i64 { rem_ctx.to_i32() } else { 1i32 } }
+            }
+            if win_t < 1i32 { win_t = 1i32 }
+            if win_t <= 1i32 { from_sfx = false }
+
+            // Apply active grammar bitmask if enabled (always T == 1)
+            if fl.grammar_sess is .Some(gs) && st.tbl.fp_session_set_grammar_mask != 0u64 && fl.mask_buf.len() > 0u64 {
+                if gs.fill_bitmask(mut fl.mask_buf.view_of_mut()) {
+                    let _ = BasaltCapiIndirect.session_set_grammar_mask(
+                        st.tbl.fp_session_set_grammar_mask,
+                        st.sess_h,
+                        fl.mask_buf,
+                        fl.mask_buf.len(),
+                    )
+                }
+            }
+
+            let in_toks: [i32; 32] = [0i32; 32]
+            let out_toks: [i32; 32] = [0i32; 32]
+            in_toks[0u64] = fl.next_input_token
+            let n_dr_used: u64 = if win_t > 1i32 { (win_t - 1i32).to_u64() } else { 0u64 }
+            for i in 0u64..n_dr_used {
+                in_toks[i + 1u64] = if from_sfx { sfx_buf[i] } else { fl.draft_ids[i] }
+            }
+            // When forcing a tool call after `</think>`, clamp `win_t` so `</think>` never sits before
+            // the final emitted row (mathematically guaranteeing zero speculative overshoot past `</think>`).
+            if !fl.forced_after_think.is_empty() && st.tok_think_close >= 0i32 && win_t > 1i32 {
+                for i in 1u64..win_t.to_u64() {
+                    if in_toks[i] == st.tok_think_close {
+                        win_t = i.to_i32()
+                        if win_t <= 1i32 { from_sfx = false }
+                        break
+                    }
+                }
+            }
+
+            let dec_flags: u32 = 0u32
+            if !fl.first_window && fl.completion_tokens == 1u32 {
+                dec_flags = dec_flags | BASALT_DECODE_FIRST_CONT
+            }
+            if win_t > 1i32 && !has_grammar && !from_sfx {
+                dec_flags = dec_flags | BASALT_DECODE_DRAWN_DRAFTS
+            }
+
+            let round_t0: u64 = std.perf.now_ns()
+            let dec_out = empty_decode_out()
+            let rc = BasaltCapiIndirect.decode_window(
+                st.tbl.fp_decode_window,
+                st.sess_h,
+                in_toks,
+                win_t,
+                fl.pos,
+                fl.sampler,
+                dec_flags,
+                mut out_toks,
+                -1i32,
+                0u64,
+                mut dec_out,
+            )
+            if rc != BASALT_OK || dec_out.n_emitted <= 0i32 {
+                st.live_valid = false
+                let err = capi_last_err_str(st.tbl)
+                st.active = .Some(move fl)
+                return .Failed { message: "decode_window failed ($rc): $err" }
+            }
+
+            let n_emitted: i32 = if dec_out.n_emitted > win_t { win_t } else { dec_out.n_emitted }
+            let n_emit_u64: u64 = n_emitted.to_u64()
+            // Keep st.live_tokens bit-exact with basalt_capi.cpp update_session_history_after_commit
+            if st.live_valid {
+                st.live_tokens.push(in_toks[0u64])
+                for i in 1u64..n_emit_u64 {
+                    st.live_tokens.push(out_toks[i - 1u64])
+                }
+            }
+            fl.pos += n_emitted.to_i64()
+            fl.sampler.counter += n_emit_u64
+            fl.draft_windows += 1u64
+            if win_t > 1i32 {
+                fl.drafts_offered += (win_t - 1i32).to_u64()
+                if dec_out.n_accepted > 0i32 {
+                    fl.drafts_accepted += dec_out.n_accepted.to_u64()
+                }
+            }
+
+            // Batch-detokenize ALL verified non-EOS tokens of this window into one SSE delta!
+            let emit_count: u32 = 0u32
+            let last_emitted: i32 = 0i32
+            let hit_eos: bool = false
+            for i in 0u64..n_emit_u64 {
+                let tok = out_toks[i]
+                if is_eos_token(st.vocab, tok) {
+                    hit_eos = true
+                    fl.pending_eos = true
+                    fl.has_next_input = false
+                    break
+                }
+                st.sfx.append_one(tok)
+                append_detok_bytes(mut st, mut fl, tok)
+                emit_count += 1u32
+                last_emitted = tok
+                if fl.completion_tokens + emit_count >= fl.max_tokens {
+                    fl.has_next_input = false
+                    break
+                }
+            }
+            fl.completion_tokens += emit_count
+
+            if has_grammar && !hit_eos && emit_count > 0u32 {
+                if fl.grammar_sess is .Some(gs) {
+                    let _ = gs.accept_token(last_emitted)
+                }
+            }
+
+            // Save confidences of the window that just ran before launching next draft block
+            let prev_conf: [f32; 32] = fl.draft_conf
+            let was_first: bool = fl.first_window
+            let was_drafter_before: bool = fl.drafter_before
+            fl.n_draft = 0i32
+            fl.drafter_after = false
+
+            let can_continue: bool = !hit_eos
+                && fl.has_next_input
+                && (st.desc.max_context <= 0i64 || fl.pos < st.desc.max_context)
+            // If `tool_choice` forced a call after thinking and `</think>` just landed as the final token,
+            // prefill `[</think>, <tool_call>\n, <function=NAME>\n...]` seamlessly into the live session!
+            let injected_forced: bool = false
+            if can_continue
+                && !fl.forced_after_think.is_empty()
+                && st.tok_think_close >= 0i32
+                && emit_count > 0u32
+                && last_emitted == st.tok_think_close
+            {
+                let forced_str = fl.forced_after_think.clone()
+                fl.forced_after_think = ""
+                let inj: Vec<i32> = Vec.with_capacity<i32>(16u64)
+                inj.push(st.tok_think_close)
+                if forced_str.starts_with("<tool_call>\n") {
+                    let _ = tokenize_append(st.tbl, st.model_h, b"<tool_call>\n", true, mut inj)
+                    if forced_str.len() > 12u64 {
+                        let fb: [u8] = forced_str
+                        let _ = tokenize_append(st.tbl, st.model_h, fb[12u64..fb.len()], false, mut inj)
+                    }
+                } else {
+                    let fb: [u8] = forced_str
+                    let _ = tokenize_append(st.tbl, st.model_h, fb, true, mut inj)
+                }
+                if inj.len() >= 2u64 && (st.desc.max_context <= 0i64 || fl.pos + inj.len().to_i64() <= st.desc.max_context) {
+                    let pf_cnt: u64 = inj.len() - 1u64
+                    let popts = BasaltPrefillOpts {
+                        struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
+                        flags: 0u32,
+                        total_tokens: pf_cnt.to_i32(),
+                        reserved0: 0i32,
+                        rows_after: -1i64,
+                    }
+                    let cancel = I32Cell { value: 0i32 }
+                    let processed = I32Cell { value: 0i32 }
+                    let rc_inj = BasaltCapiIndirect.prefill_chunk(
+                        st.tbl.fp_prefill_chunk,
+                        st.sess_h,
+                        inj.view_of()[0u64..pf_cnt],
+                        pf_cnt.to_i32(),
+                        fl.pos,
+                        popts,
+                        0u64,
+                        0u64,
+                        mut cancel,
+                        mut processed,
+                    )
+                    if rc_inj == BASALT_OK {
+                        if st.live_valid {
+                            for j in 0u64..pf_cnt { st.live_tokens.push(inj[j]) }
+                        }
+                        fl.pos += pf_cnt.to_i64()
+                        fl.next_input_token = inj[pf_cnt]
+                        for j in 1u64..inj.len() {
+                            st.sfx.append_one(inj[j])
+                            append_detok_bytes(mut st, mut fl, inj[j])
+                        }
+                        injected_forced = true
+                    }
+                }
+            }
+            if can_continue && !injected_forced {
+                let anchor: i32 = out_toks[n_emit_u64 - 1u64]
+                fl.next_input_token = anchor
+                if can_neural_draft {
+                    let max_dr: i32 = st.max_window - 1i32
+                    // Skip launching GPU drafter when prompt lookup already has a long high-confidence exact match
+                    let pre_buf: [i32; 32] = [0i32; 32]
+                    let pre_k: i32 = st.sfx.propose(max_dr, mut pre_buf)
+                    let pre_match: i32 = st.sfx.last_match
+                    let skip_for_sfx: bool = basalt_blood.engine.suffix_replaces_launch(
+                        pre_match,
+                        pre_k,
+                        st.max_window,
+                        st.draft_policy.lookup_rate(pre_match) >= 0.90,
+                    )
+                    if !skip_for_sfx && st.draft_policy.draft_next() {
+                        let rc_db = BasaltCapiIndirect.session_draft_begin(
+                            st.tbl.fp_session_draft_begin,
+                            st.sess_h,
+                            anchor,
+                            fl.pos,
+                            max_dr,
+                        )
+                        if rc_db == BASALT_OK {
+                            fl.drafter_after = true
+                            let dc_cell = I32Cell { value: 0i32 }
+                            let rc_de = BasaltCapiIndirect.session_draft_end(
+                                st.tbl.fp_session_draft_end,
+                                st.sess_h,
+                                mut fl.draft_ids,
+                                mut fl.draft_conf,
+                                max_dr,
+                                mut dc_cell,
+                            )
+                            if rc_de == BASALT_OK && dc_cell.value > 0i32 {
+                                fl.n_draft = if dc_cell.value <= max_dr { dc_cell.value } else { max_dr }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !was_first && !has_grammar {
+                let wall_ms: f64 = (std.perf.now_ns() - round_t0).to_f64() / 1_000_000.0
+                let eff_ms: f64 = if (dec_out.flags & BASALT_DECODE_OUT_COLD) != 0u32 {
+                    0.0
+                } else if wall_ms > dec_out.capture_ms {
+                    wall_ms - dec_out.capture_ms
+                } else {
+                    0.0
+                }
+                if from_sfx {
+                    st.draft_policy.observe_lookup(win_t, dec_out.n_accepted, sfx_match, eff_ms)
+                } else {
+                    let round_kind: basalt_blood.engine.DraftRoundKind = if was_drafter_before && fl.drafter_after {
+                        .Drafted
+                    } else if !was_drafter_before && !fl.drafter_after {
+                        .Plain
+                    } else {
+                        .Transition
+                    }
+                    st.draft_policy.observe_round(round_kind, win_t, n_emitted, eff_ms)
+                    st.draft_policy.observe_window(prev_conf, win_t, dec_out.n_accepted, eff_ms)
+                }
+            }
+
+            fl.first_window = false
+            fl.drafter_before = fl.drafter_after
+
+            if emit_count > 0u32 {
+                let piece = drain_utf8_carry(mut fl)
+                let d_len: u32 = if win_t > 0i32 { win_t.to_u32() } else { 1u32 }
+                let d_off = fl.drafts_offered
+                let d_acc = fl.drafts_accepted
+                st.active = .Some(move fl)
+                return .Token {
+                    token_id: last_emitted,
+                    text: piece,
+                    token_count: emit_count,
+                    draft_len: d_len,
+                    drafts_offered: d_off,
+                    drafts_accepted: d_acc,
+                }
+            }
+
+            if st.live_valid {
+                maybe_park_checkpoint(mut st)
+            }
+            let res = build_done_event(st, fl, "stop")
+            st.active = .Some(move fl)
+            res
+        }
+    }
+
+    fn cancel(handle: u64) {
+        state.with { mut st =>
+            if st.active is .Some(fl) && fl.id == handle {
+                if std.mem.take(mut st.active) is .Some(f) {
+                    let f2 = LiveFlight { cancelled: true, ..f }
+                    st.active = .Some(move f2)
+                }
+            }
+        }
+    }
+
+    fn release(handle: u64) {
+        state.with { mut st =>
+            if st.active is .Some(fl) && fl.id == handle {
+                if std.mem.take(mut st.active) is .Some(f) {
+                    if f.grammar_sess is .Some(gs) {
+                        gs.close()
+                    }
+                }
+                if st.tbl.fp_session_set_grammar_mask != 0u64 {
+                    let _ = BasaltCapiIndirect.session_clear_grammar_mask(
+                        st.tbl.fp_session_set_grammar_mask,
+                        st.sess_h,
+                        0u64,
+                        0u64,
+                    )
+                }
+            }
+        }
+    }
+
+    fn trim() -> basalt_blood.engine.TrimReport fails { basalt_blood.engine.EngineError } {
+        state.with { mut st =>
+            release_all_checkpoints(mut st)
+            let before = I64Cell { value: 0i64 }
+            let after = I64Cell { value: 0i64 }
+            if st.tbl.fp_trim_memory != 0u64 {
+                let rc = BasaltCapiIndirect.trim_memory(
+                    st.tbl.fp_trim_memory,
+                    st.model_h,
+                    BASALT_TRIM_RAM | BASALT_TRIM_VRAM_SWEEP,
+                    mut before,
+                    mut after,
+                )
+                if rc != BASALT_OK {
+                    fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                }
+            }
+            let trimmed: u64 = if before.value > after.value { (before.value - after.value).to_u64() } else { 0u64 }
+            let rss_mib: u64 = BasaltDlSys.rss_bytes() / (1024u64 * 1024u64)
+            basalt_blood.engine.TrimReport { trimmed_mib: trimmed, rss_after_mib: rss_mib }
+        }
+    }
+}
+
+/// Queries `basalt_doctor_json` from `basalt_capi.dll` directly via Blood `@indirect` (no model required).
+pub fn query_capi_doctor_json(dll_path: str) -> str needs { BasaltDlSys, BasaltCapiIndirect } fails { CapiLoadError } {
+    let tbl = load_capi_table(dll_path)?
+    defer { let _ = BasaltDlSys.dlclose(tbl.dll_handle) }
+    if tbl.fp_doctor_json == 0u64 {
+        fail CapiLoadError { message: "basalt_doctor_json symbol missing" }
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let out_len = U64Cell { value: 0u64 }
+    let rc = BasaltCapiIndirect.doctor_json(tbl.fp_doctor_json, mut buf.view_of_mut(), 8192u64, mut out_len)
+    if rc != BASALT_OK {
+        fail CapiLoadError { message: "basalt_doctor_json returned $rc" }
+    }
+    let n: u64 = if out_len.value <= 8192u64 { out_len.value } else { 8192u64 }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..n])
+}
+
+/// Closes live engine resources explicitly (helper for standalone tests / shutdown).
+pub fn query_process_rss_bytes() -> u64 needs { BasaltDlSys } {
+    BasaltDlSys.rss_bytes()
+}

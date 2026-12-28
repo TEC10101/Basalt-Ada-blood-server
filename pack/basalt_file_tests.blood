@@ -1,0 +1,67 @@
+namespace basalt_blood.pack
+
+@budget(max_heap_allocs: 0)
+priv fn inspect_and_find_zero_alloc(src: [u8]) -> Option<SectionInfo> fails { PackError } {
+    let hdr = inspect_header(src)?
+    validate_sections(src, hdr)?
+    find_section(src, hdr, b"meta")
+}
+
+test "basalt v3 header and section lookup run with zero heap allocs" {
+    let raw = build_test_pack("meta", b"{\"model_name\":\"Qwen4-35B-A3B\"}")
+    let found = inspect_and_find_zero_alloc(raw)?
+    let .Some(sec) = found else { assert false; return }
+    assert sec.offset == SECTION_ALIGN
+    assert sec.bytes == 30u64
+    let .Some(slice) = section_slice(raw, sec) else { assert false; return }
+    assert std.text.from_utf8_slice(slice)? == "{\"model_name\":\"Qwen4-35B-A3B\"}"
+}
+
+test "basalt parser rejects bad magic, version, and non-primary part" {
+    let bad: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let r1 = try inspect_header(bad)
+    assert r1 is .Err(.BadMagic)
+
+    let v99 = std.bytes.Bytes.with_capacity(64u64)
+    v99.push_u32_le(BASALT_MAGIC_LO)
+    v99.push_u32_le(BASALT_MAGIC_HI)
+    v99.push_u32_le(99u32)
+    v99.resize(64u64, 0u8)
+    let r2 = try inspect_header(v99)
+    assert r2 is .Err(.UnsupportedVersion { version: 99u32 })
+
+    let p2 = std.bytes.Bytes.with_capacity(64u64)
+    p2.push_u32_le(BASALT_MAGIC_LO)
+    p2.push_u32_le(BASALT_MAGIC_HI)
+    p2.push_u32_le(MODEL_VERSION_V3)
+    p2.push_u32_le(0u32)
+    p2.push_u64_le(64u64)
+    p2.push_byte(1u8) // part 1 refused as --model
+    p2.resize(64u64, 0u8)
+    let r3 = try inspect_header(p2)
+    assert r3 is .Err(.NonPrimaryPart { part: 1u8 })
+}
+
+test "basalt v3 multi-part table reads part entries cleanly" {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(BASALT_MAGIC_LO)
+    b.push_u32_le(BASALT_MAGIC_HI)
+    b.push_u32_le(MODEL_VERSION_V3)
+    b.push_u32_le(0u32)
+    b.push_u64_le(SECTION_ALIGN)
+    b.push_byte(0u8) // part 0
+    b.push_byte(2u8) // 2 extra parts
+    for _ in 0u64..38u64 { b.push_byte(0u8) }
+    // PartEntry 0 (40B)
+    b.push_u64_le(100_000_000u64)
+    for _ in 0u64..32u64 { b.push_byte(0xAAu8) }
+    // PartEntry 1 (40B)
+    b.push_u64_le(200_000_000u64)
+    for _ in 0u64..32u64 { b.push_byte(0xBBu8) }
+    let hdr = inspect_header(b)?
+    assert hdr.extra_parts == 2u8
+    let .Some(pe0) = part_entry_at(b, hdr, 0u8) else { assert false; return }
+    let .Some(pe1) = part_entry_at(b, hdr, 1u8) else { assert false; return }
+    assert pe0.index == 1u8 && pe0.bytes == 100_000_000u64
+    assert pe1.index == 2u8 && pe1.bytes == 200_000_000u64
+}

@@ -1,0 +1,116 @@
+namespace basalt_blood.bench
+
+/// Lightweight in-process ABBA loopback SSE host-overhead benchmark harness.
+/// Measures steady-state parse + output-parser + SSE serialization latency, heap alloc deltas,
+/// and process RSS using Blood's built-in `std.perf.stats.build_abba_schedule`.
+pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
+    std.sys.Stdio,
+    basalt_blood.ffi.BasaltDlSys,
+} fails { std.sys.IoError } {
+    let schedule = std.perf.stats.build_abba_schedule(2u64, rounds)
+    let openai_samples: Vec<u64> = Vec.with_capacity<u64>(rounds * 2u64)
+    let anth_samples: Vec<u64> = Vec.with_capacity<u64>(rounds * 2u64)
+
+    let sse_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let popts = basalt_blood.chat.ParserOpts { start_in_reasoning: true, parse_tools: false }
+    let parser = basalt_blood.chat.StreamOutputParser.new(popts)
+    let sample_pack = basalt_blood.pack.build_test_pack("meta", b"{\"model_name\":\"Qwen4-35B-A3B\"}")
+    let pack_sections: u32 = match try basalt_blood.pack.inspect_header(sample_pack) {
+        .Ok(h) => h.n_sections
+        .Err(_) => 0u32
+    }
+
+    // Warmup
+    for _ in 0u64..8u64 {
+        sse_buf.clear()
+        basalt_blood.server.write_openai_chat_sse_delta(mut sse_buf, b"chatcmpl-w", 1700000000u64, b"qwen4", false, b"token ", b"", b"")
+    }
+
+    let allocs_before = std.perf.heap_allocs()
+    for slot in schedule {
+        let t0 = std.perf.now_ns()
+        parser.reset(popts)
+        for t in 0u64..tokens_per_req {
+            sse_buf.clear()
+            let tok: [u8] = if t == 4u64 { b"</think>\nAnswer " } else { b"hello " }
+            if slot.index == 0u64 {
+                parser.feed(tok) { ch, sl =>
+                    match ch {
+                        .Reasoning => basalt_blood.server.write_openai_chat_sse_delta(mut sse_buf, b"chatcmpl-1", 1700000000u64, b"qwen4", false, b"", sl, b"")
+                        .Content => basalt_blood.server.write_openai_chat_sse_delta(mut sse_buf, b"chatcmpl-1", 1700000000u64, b"qwen4", false, sl, b"", b"")
+                        .ToolCallJson => ()
+                    }
+                }
+            } else {
+                parser.feed(tok) { ch, sl =>
+                    match ch {
+                        .Reasoning => basalt_blood.server.write_anthropic_sse_delta(mut sse_buf, 0u64, b"thinking_delta", b"thinking", sl)
+                        .Content => basalt_blood.server.write_anthropic_sse_delta(mut sse_buf, 1u64, b"text_delta", b"text", sl)
+                        .ToolCallJson => ()
+                    }
+                }
+            }
+        }
+        let dt_ns = std.perf.now_ns() - t0
+        let per_tok_ns: u64 = if tokens_per_req > 0u64 { dt_ns / tokens_per_req } else { dt_ns }
+        if slot.index == 0u64 {
+            openai_samples.push(per_tok_ns)
+        } else {
+            anth_samples.push(per_tok_ns)
+        }
+    }
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let rss_kib: u64 = basalt_blood.ffi.query_process_rss_bytes() / 1024u64
+
+    let oa_med: f64 = match std.perf.stats.summarize_spread_ns(openai_samples) {
+        .Some(s) => s.median
+        .None => 0.0
+    }
+    let an_med: f64 = match std.perf.stats.summarize_spread_ns(anth_samples) {
+        .Some(s) => s.median
+        .None => 0.0
+    }
+    std.sys.Stdio.write_out("[bench-loopback] abba_rounds=$rounds tokens_per_req=$tokens_per_req openai_sse_ns_per_tok=$oa_med anthropic_sse_ns_per_tok=$an_med steady_heap_allocs=$allocs_delta rss_kib=$rss_kib pack_sections=$pack_sections\n")?
+}
+
+pub fn bench_openai_sse_frame(mut b: std.perf.Bencher) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let total: u64 = 0u64
+    while b.step() {
+        out.clear()
+        basalt_blood.server.write_openai_chat_sse_delta(
+            mut out,
+            b"chatcmpl-bench",
+            1700000000u64,
+            b"Qwen4-35B-A3B-NVFP4",
+            false,
+            b" token",
+            b"",
+            b"",
+        )
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+pub fn bench_anthropic_sse_frame(mut b: std.perf.Bencher) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let total: u64 = 0u64
+    while b.step() {
+        out.clear()
+        basalt_blood.server.write_anthropic_sse_delta(mut out, 0u64, b"text_delta", b"text", b" token")
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+pub fn bench_basalt_header_inspect(mut b: std.perf.Bencher) -> u64 {
+    let pack = basalt_blood.pack.build_test_pack("meta", b"{\"model_name\":\"Qwen4-35B-A3B\"}")
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try basalt_blood.pack.inspect_header(pack)).ok() is .Some(hdr) {
+            acc = acc.wrapping_add(hdr.n_sections.to_u64())
+        }
+    }
+    acc
+}

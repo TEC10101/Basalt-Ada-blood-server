@@ -1,0 +1,268 @@
+namespace basalt_blood
+
+priv struct CliOpts {
+    port: u16 = 8084u16
+    bind_all: bool = false
+    model_path: str = ""
+    capi_dll: str = ""
+    web_dir: str = ""
+    max_context: i64 = 32_768i64
+    kv_format: str = "int8"
+    ple_io: str = "direct"
+    expert_cache: i32 = 0i32
+    vram_reserve_mib: i32 = 0i32
+    spec: i32 = 0i32
+    resident_experts: bool = true
+    resident_budget_gib: u64 = 0u64
+    sim_mode: bool = false
+    bench_loopback: bool = false
+    doctor_capi: bool = false
+    show_help: bool = false
+}
+
+priv fn parse_cli(args: [str]) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            i += 1u64
+        } else if a == "--sim" {
+            opts.sim_mode = true
+            i += 1u64
+        } else if a == "--bench-loopback" {
+            opts.bench_loopback = true
+            i += 1u64
+        } else if a == "--doctor-capi" {
+            opts.doctor_capi = true
+            i += 1u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p: u64 = std.num.parse_u64(args[i + 1u64]) ?? 8084u64
+            opts.port = if p <= 65535u64 { p.to_u16() } else { 8084u16 }
+            i += 2u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            let h = args[i + 1u64]
+            opts.bind_all = h == "0.0.0.0" || h == "*"
+            i += 2u64
+        } else if a == "--model" && i + 1u64 < args.len() {
+            opts.model_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--capi-dll" && i + 1u64 < args.len() {
+            opts.capi_dll = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--web-dir" && i + 1u64 < args.len() {
+            opts.web_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--max-context" && i + 1u64 < args.len() {
+            opts.max_context = std.num.parse_i64(args[i + 1u64]) ?? 32_768i64
+            i += 2u64
+        } else if a == "--kv" && i + 1u64 < args.len() {
+            opts.kv_format = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--ple-io" && i + 1u64 < args.len() {
+            opts.ple_io = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--expert-cache" && i + 1u64 < args.len() {
+            opts.expert_cache = (std.num.parse_i64(args[i + 1u64]) ?? 0i64).to_i32()
+            i += 2u64
+        } else if a == "--vram-reserve-mib" && i + 1u64 < args.len() {
+            opts.vram_reserve_mib = (std.num.parse_i64(args[i + 1u64]) ?? 0i64).to_i32()
+            i += 2u64
+        } else if a == "--spec" && i + 1u64 < args.len() {
+            opts.spec = (std.num.parse_i64(args[i + 1u64]) ?? 0i64).to_i32()
+            i += 2u64
+        } else if a == "--resident-experts" {
+            opts.resident_experts = true
+            i += 1u64
+        } else if a == "--no-resident-experts" {
+            opts.resident_experts = false
+            i += 1u64
+        } else if a == "--resident-budget-gib" && i + 1u64 < args.len() {
+            opts.resident_budget_gib = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    opts
+}
+
+priv fn usage_text() -> str {
+    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            basalt_blood.ffi.BasaltDlSys,
+            basalt_blood.ffi.BasaltCapiIndirect,
+            basalt_blood.engine.BgGrammarSys,
+            basalt_blood.server.HwTelemetry.Live,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let args = std.os.args()
+            let opts = parse_cli(args)
+            if opts.show_help || args.len() == 0u64 {
+                return try {
+                    std.sys.Stdio.write_out(usage_text())?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8
+                }
+            }
+            if opts.bench_loopback {
+                return try {
+                    basalt_blood.bench.run_loopback_sse_abba(10u64, 256u64)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("bench io error at $path: $kind")
+                        1u8
+                    }
+                }
+            }
+            if opts.doctor_capi {
+                let dll = if opts.capi_dll.is_empty() {
+                    "..\\Basalt-Ada-capi\\bin\\basalt_capi.dll"
+                } else {
+                    opts.capi_dll.clone()
+                }
+                return try {
+                    let doc = basalt_blood.ffi.query_capi_doctor_json(dll)?
+                    std.sys.Stdio.write_out("$doc\n")?
+                    0u8
+                } catch {
+                    basalt_blood.ffi.CapiLoadError { message } => {
+                        std.sys.Stdio.eprintln("doctor-capi error: $message")
+                        1u8
+                    }
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("io error at $path: $kind")
+                        1u8
+                    }
+                }
+            }
+
+            let bind_addr: u32 = if opts.bind_all { http.ANY_ADDR } else { http.LOOPBACK }
+            let srv_cfg = http.ServerConfig {
+                addr: bind_addr,
+                port: opts.port,
+                tick_ms: .Some(1000u64),
+                drain_ms: 5000u64,
+            }
+            let bind_label = if opts.bind_all { "0.0.0.0" } else { "127.0.0.1" }
+
+            if opts.sim_mode {
+                let model_label = if opts.model_path.is_empty() { "basalt-blood-sim" } else { opts.model_path.clone() }
+                return try {
+                    let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?
+                    defer basalt_blood.server.ServerRuntime.release(move rt)
+                    provide {
+                        http.SseHub.Memory(http.SseHubConfig {}),
+                        basalt_blood.engine.Engine.Sim(model_label),
+                        basalt_blood.server.BasaltExchangeShared(rt.share()),
+                        basalt_blood.server.BasaltTicker(rt.share()),
+                    } {
+                        let sigs = std.sys.Signals.open([.Int, .Term])?
+                        defer { let _ = try sigs.close() }
+                        let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+                        defer http.ServerHandle.release(move handle)
+                        let rss_kib = basalt_blood.ffi.query_process_rss_bytes() / 1024u64
+                        let banner = "basalt-blood (sim) listening on http://$bind_label:${srv.port()} (rss=${rss_kib} KiB)"
+                        rt.log_info("srv", banner)
+                        std.sys.Stdio.eprintln(banner)
+                        srv.run_on_signals(sigs)?
+                    }
+                    0u8
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("server io error at $path: $kind")
+                        1u8
+                    }
+                    rc => {
+                        std.sys.Stdio.eprintln("route conflict: $rc")
+                        2u8
+                    }
+                }
+            }
+
+            if opts.model_path.is_empty() || opts.capi_dll.is_empty() {
+                std.sys.Stdio.eprintln("error: --model and --capi-dll are required (or pass --sim / --doctor-capi / --bench-loopback)")
+                return 2u8
+            }
+
+            // Validate .basalt header pre-flight (logs warning if non-.basalt)
+            try {
+                let meta_json = basalt_blood.pack.read_pack_meta_json(opts.model_path)?
+                std.sys.Stdio.eprintln("basalt-blood: verified .basalt header (meta=${meta_json.len()} bytes)")
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("basalt-blood: cannot open model '$path': $kind")
+                    return 1u8
+                }
+                basalt_blood.pack.PackError.BadMagic => {
+                    std.sys.Stdio.eprintln("basalt-blood: note: non-.basalt header; delegating format check to basalt_capi.dll")
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("basalt-blood: warning: meta section is not valid UTF-8")
+                }
+                pe => {
+                    std.sys.Stdio.eprintln("basalt-blood: invalid .basalt pack header: $pe")
+                    return 1u8
+                }
+            }
+
+            let live_cfg = basalt_blood.ffi.LiveConfig {
+                dll_path: opts.capi_dll,
+                model_path: opts.model_path,
+                max_context: opts.max_context,
+                kv_format: opts.kv_format,
+                ple_io: opts.ple_io,
+                expert_cache: opts.expert_cache,
+                vram_reserve_mib: opts.vram_reserve_mib,
+                max_sessions: 1i32,
+                spec: opts.spec,
+                resident_experts: opts.resident_experts,
+                resident_budget_gib: opts.resident_budget_gib,
+            }
+            try {
+                let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?
+                defer basalt_blood.server.ServerRuntime.release(move rt)
+                provide {
+                    http.SseHub.Memory(http.SseHubConfig {}),
+                    basalt_blood.ffi.LiveEngine(live_cfg),
+                    basalt_blood.server.BasaltExchangeShared(rt.share()),
+                    basalt_blood.server.BasaltTicker(rt.share()),
+                } {
+                    let info = basalt_blood.engine.Engine.info()
+                    let sigs = std.sys.Signals.open([.Int, .Term])?
+                    defer { let _ = try sigs.close() }
+                    let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+                    defer http.ServerHandle.release(move handle)
+                    let banner = "basalt-blood listening on http://$bind_label:${srv.port()} model=${info.model_id} arch=${info.arch} spec_win=${info.max_window} vram=${info.vram_used_mib}/${info.vram_total_mib} MiB rss=${info.ram_used_mib} MiB"
+                    rt.log_info("eng", "loaded ${info.model_id} (${info.arch}, ctx=${info.context_length}, spec_win=${info.max_window}, vram=${info.vram_used_mib}/${info.vram_total_mib} MiB)")
+                    rt.log_info("srv", banner)
+                    std.sys.Stdio.eprintln(banner)
+                    srv.run_on_signals(sigs)?
+                }
+                0u8
+            } catch {
+                basalt_blood.ffi.CapiLoadError { message } => {
+                    std.sys.Stdio.eprintln("capi load error: $message")
+                    1u8
+                }
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("server io error at $path: $kind")
+                    1u8
+                }
+                rc => {
+                    std.sys.Stdio.eprintln("route conflict: $rc")
+                    2u8
+                }
+            }
+        }
+    }
+}
