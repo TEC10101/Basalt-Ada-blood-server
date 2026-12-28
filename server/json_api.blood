@@ -267,7 +267,7 @@ priv fn clone_tools(tools: [basalt_blood.chat.ToolDef]) -> Vec<basalt_blood.chat
 
 priv fn clamp_max_tokens(raw: i64, default_val: u32) -> u32 {
     if raw <= 0i64 { return default_val }
-    if raw > 131_072i64 { return 131_072u32 }
+    if raw > 262_144i64 { return 262_144u32 }
     raw.to_u32()
 }
 
@@ -669,6 +669,29 @@ pub fn write_openai_chat_sse_tool_call(
     push_escaped_str_bytes(mut out, name)
     out.push_bytes(b",\"arguments\":")
     push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
+}
+
+/// Emits a standard OpenAI streaming continuation chunk carrying only `index` and the next
+/// `function.arguments` fragment for large tool calls.
+pub fn write_openai_chat_sse_tool_call_args_delta(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    call_idx: u64,
+    args_chunk: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"function\":{\"arguments\":")
+    push_escaped_str_bytes(mut out, args_chunk)
     out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
 }
 

@@ -244,13 +244,63 @@ priv struct SimState {
     trim_calls: u64
 }
 
+priv fn build_sized_sim_tool_tokens(target_bytes: u64, n_chunks: u64) -> Vec<str> {
+    let toks: Vec<str> = Vec.with_capacity<str>(n_chunks + 6u64)
+    toks.push("Planning large write payload with Unicode and escaped JSON.</think>")
+    toks.push("<tool_call>\n<function=write>\n<parameter=path>\nlarge_file.ts\n</parameter>\n<parameter=content>\n")
+    // Rich multiline source line with quotes, backslashes, Unicode, JSON, and literal XML tags (~128 B/line)
+    let unit = "const line = \"quoted \\\"json\\\": {\\\"ok\\\":true} // 日本語 🚀 <parameter=inner>ok</parameter>\\n\";\n"
+    let unit_len = unit.len()
+    let total_lines = (target_bytes + unit_len - 1u64) / unit_len
+    let lines_per_chunk = if n_chunks > 0u64 && total_lines > n_chunks { (total_lines + n_chunks - 1u64) / n_chunks } else { 1u64 }
+    let line_idx: u64 = 0u64
+    while line_idx < total_lines {
+        let buf = std.bytes.Bytes.with_capacity(lines_per_chunk * (unit_len + 8u64))
+        let j: u64 = 0u64
+        while j < lines_per_chunk && line_idx < total_lines {
+            buf.push_u64(line_idx + 1u64)
+            buf.push_str(": ")
+            buf.push_str(unit)
+            line_idx += 1u64
+            j += 1u64
+        }
+        toks.push(buf.to_str() ?? "")
+    }
+    toks.push("</parameter>\n</function>\n</tool_call>")
+    toks
+}
+
 priv fn default_sim_tokens(req: GenRequest) -> Vec<str> {
     match req.grammar {
         .JsonObject | .JsonSchema { .. } => {
             ["{\"status\":", "\"ok\",", "\"engine\":", "\"basalt-blood\"}"]
         }
         _ => {
-            if req.prompt.contains("use_xml_tool") {
+            if req.prompt.contains("sim_write_100") {
+                // Emits 100 numbered lines across 100+ token steps (> pkg/http's EXCHANGE_MAX_EMPTY_PULLS=64)
+                let toks: Vec<str> = Vec.with_capacity<str>(110u64)
+                toks.push("Need to write 100 numbered lines to test.txt.</think>")
+                toks.push("<tool_call>\n<function=write>\n<parameter=path>\ntest.txt\n</parameter>\n<parameter=content>\n")
+                for n in 1u64..=100u64 {
+                    let b = std.bytes.Bytes.with_capacity(24u64)
+                    if n < 10u64 { b.push_str("00") } else if n < 100u64 { b.push_str("0") }
+                    b.push_u64(n)
+                    b.push_str(if n < 100u64 { ": hello world\n" } else { ": hello world" })
+                    toks.push(b.to_str() ?? "")
+                }
+                toks.push("\n</parameter>\n</function>\n</tool_call>")
+                toks
+            } else if req.prompt.contains("sim_tool_128kb") {
+                build_sized_sim_tool_tokens(131_072u64, 96u64)
+            } else if req.prompt.contains("sim_tool_64kb") {
+                build_sized_sim_tool_tokens(65_536u64, 90u64)
+            } else if req.prompt.contains("sim_tool_16kb") {
+                build_sized_sim_tool_tokens(16_384u64, 80u64)
+            } else if req.prompt.contains("sim_tool_4kb") {
+                build_sized_sim_tool_tokens(4_096u64, 72u64)
+            } else if req.prompt.contains("sim_tool_1kb") {
+                build_sized_sim_tool_tokens(1_024u64, 16u64)
+            } else if req.prompt.contains("use_xml_tool") {
                 [
                     "Checking file.</think>",
                     "<tool_call>\n<function=read>\n<parameter=path>\nstatus.txt\n</parameter>\n</function>\n</tool_call>",

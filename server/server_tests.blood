@@ -403,3 +403,188 @@ test "BasaltExchange handles Qwen4 XML tool calls, parallel calls, literal XML a
         assert r_mt.status == 200u16
     }
 }
+
+/// Reassembles an OpenAI streaming SSE response body (including chunked `delta.tool_calls`
+/// continuations and `: keep-alive` comments) into structured fields for strict wire assertions.
+priv struct ReassembledSse {
+    pub reasoning: str
+    pub content: str
+    pub call_id: str
+    pub call_name: str
+    pub call_args: str
+    pub call_chunks: u64
+    pub max_event_bytes: u64
+    pub finish_reason: str
+    pub saw_usage: bool
+    pub saw_done: bool
+}
+
+priv fn reassemble_openai_sse(body: str) -> ReassembledSse fails { std.json.Bad } {
+    let r_buf = std.bytes.Bytes.with_capacity(256u64)
+    let c_buf = std.bytes.Bytes.with_capacity(256u64)
+    let a_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let call_id = ""
+    let call_name = ""
+    let call_chunks: u64 = 0u64
+    let max_ev: u64 = 0u64
+    let finish_reason = ""
+    let saw_usage = false
+    let saw_done = false
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with(":") {
+            continue
+        }
+        assert line.starts_with("data: ")
+        if line.len() > max_ev { max_ev = line.len() }
+        let lb: [u8] = line
+        let payload = std.text.from_utf8_lossy(lb[6u64..lb.len()])
+        if payload == "[DONE]" {
+            saw_done = true
+            continue
+        }
+        let cur = std.json.Cursor.new(payload)
+        if cur.opt_field("usage")? is .Some(uc) {
+            if uc.kind()? is .Object { saw_usage = true }
+        }
+        if cur.opt_field("choices")? is .Some(ch_arr) {
+            if ch_arr.kind()? is .Array {
+                let it = ch_arr
+                if it.next_elem()? is .Some(ch0) {
+                    if ch0.opt_str("finish_reason")? is .Some(fr) {
+                        finish_reason = fr
+                    }
+                    if ch0.opt_field("delta")? is .Some(dc) {
+                        if dc.opt_str("reasoning_content")? is .Some(rc) { r_buf.push_str(rc) }
+                        if dc.opt_str("content")? is .Some(cc) { c_buf.push_str(cc) }
+                        if dc.opt_field("tool_calls")? is .Some(tc_arr) {
+                            if tc_arr.kind()? is .Array {
+                                let tcit = tc_arr
+                                loop {
+                                    let .Some(tc) = tcit.next_elem()? else { break }
+                                    call_chunks += 1u64
+                                    assert tc.field("index")?.as_u64()? == 0u64
+                                    if tc.opt_str("id")? is .Some(cid) {
+                                        if call_id.is_empty() {
+                                            call_id = cid
+                                        } else {
+                                            assert call_id == cid
+                                        }
+                                    }
+                                    if tc.opt_field("function")? is .Some(fc) {
+                                        if fc.opt_str("name")? is .Some(fn_name) {
+                                            call_name = fn_name
+                                        }
+                                        if fc.opt_str("arguments")? is .Some(arg_frag) {
+                                            a_buf.push_str(arg_frag)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ReassembledSse {
+        reasoning: r_buf.to_str() ?? "",
+        content: c_buf.to_str() ?? "",
+        call_id,
+        call_name,
+        call_args: a_buf.to_str() ?? "",
+        call_chunks,
+        max_event_bytes: max_ev,
+        finish_reason,
+        saw_usage,
+        saw_done,
+    }
+}
+
+test "BasaltExchange streams 100-line write and 1KB..128KB tool arguments cleanly with chunked deltas and follow-up tool result" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        http.SseHub.None,
+        HwTelemetry.None,
+        basalt_blood.engine.Engine.Sim("Qwen4-35B-A3B-NVFP4"),
+        BasaltExchange(""),
+    } {
+        let srv = http.TestServer.new()?
+        let write_tool = "{\"type\":\"function\",\"function\":{\"name\":\"write\",\"description\":\"Write file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}"
+
+        // 1. Exact reproduction of the 100-line numbered streaming write (> 100 engine steps)
+        let r100 = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\",\"tools\":[$write_tool],\"messages\":[{\"role\":\"user\",\"content\":\"sim_write_100\"}]}"
+        ))
+        assert r100.status == 200u16
+        let s100 = reassemble_openai_sse(r100.body_text()?)?
+        assert s100.saw_done
+        assert s100.saw_usage
+        assert s100.finish_reason == "tool_calls"
+        assert !s100.call_id.is_empty()
+        assert s100.call_name == "write"
+        assert s100.reasoning.contains("100 numbered lines")
+        let c100 = std.json.Cursor.new(s100.call_args)
+        assert c100.field("path")?.as_str()? == "test.txt"
+        let body100 = c100.field("content")?.as_str()?
+        assert body100.starts_with("001: hello world\n002: hello world\n")
+        assert body100.ends_with("099: hello world\n100: hello world")
+        assert body100.lines().len() == 100u64
+
+        // 2. Progressive sizes: 1KB, 4KB, 16KB, 64KB, 128KB with multiline code, Unicode, quotes, and literal XML
+        let cases: Vec<(str, u64, u64)> = [
+            ("sim_tool_1kb", 1_024u64, 1u64),
+            ("sim_tool_4kb", 4_096u64, 1u64),
+            ("sim_tool_16kb", 16_384u64, 2u64),
+            ("sim_tool_64kb", 65_536u64, 8u64),
+            ("sim_tool_128kb", 131_072u64, 16u64),
+        ]
+        for (prompt_key, min_bytes, min_chunks) in cases {
+            let resp = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+                "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\",\"tools\":[$write_tool],\"messages\":[{\"role\":\"user\",\"content\":\"$prompt_key\"}]}"
+            ))
+            assert resp.status == 200u16
+            let parsed = reassemble_openai_sse(resp.body_text()?)?
+            assert parsed.saw_done
+            assert parsed.saw_usage
+            assert parsed.finish_reason == "tool_calls"
+            assert !parsed.call_id.is_empty()
+            assert parsed.call_name == "write"
+            assert parsed.call_chunks >= min_chunks
+            // Every individual SSE event must stay well below pkg/http's 64 KiB pull high-water mark
+            assert parsed.max_event_bytes < 60_000u64
+            let arg_cur = std.json.Cursor.new(parsed.call_args)
+            assert arg_cur.field("path")?.as_str()? == "large_file.ts"
+            let content_val = arg_cur.field("content")?.as_str()?
+            assert content_val.len() >= min_bytes
+            assert content_val.starts_with("1: const line = \"quoted \\\"json\\\": {\\\"ok\\\":true} // 日本語 🚀 <parameter=inner>ok</parameter>\\n\";\n")
+            assert content_val.contains("日本語 🚀 <parameter=inner>ok</parameter>")
+        }
+
+        // 3. Subsequent tool-result turn after receiving the 100-line tool call succeeds cleanly
+        let esc_args = std.bytes.Bytes.with_capacity(s100.call_args.len() + 64u64)
+        std.json.push_str(mut esc_args, s100.call_args)
+        let esc_args_str = esc_args.to_str()?
+        let follow_body = "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[$write_tool],\"messages\":[{\"role\":\"user\",\"content\":\"Write 100 lines\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"${s100.call_id}\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":$esc_args_str}}]},{\"role\":\"tool\",\"tool_call_id\":\"${s100.call_id}\",\"content\":\"Wrote 100 lines to test.txt\"}]}"
+        let r_follow = srv.call(http.TestReq.post("/v1/chat/completions").body_json(follow_body))
+        assert r_follow.status == 200u16
+        let s_follow = reassemble_openai_sse(r_follow.body_text()?)?
+        assert s_follow.saw_done
+        assert s_follow.finish_reason == "stop"
+        assert !s_follow.content.is_empty()
+
+        // 4. Anthropic /v1/messages also chunks 16KB tool_use input_json_delta cleanly
+        let r_anth = srv.call(http.TestReq.post("/v1/messages").body_json(
+            "{\"model\":\"Qwen4-35B-A3B-NVFP4\",\"max_tokens\":4096,\"stream\":true,\"tools\":[{\"name\":\"write\",\"description\":\"Write\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"sim_tool_16kb\"}]}"
+        ))
+        assert r_anth.status == 200u16
+        let anth_txt = r_anth.body_text()?
+        assert anth_txt.contains("\"type\":\"tool_use\"")
+        assert anth_txt.contains("\"type\":\"input_json_delta\"")
+        assert anth_txt.contains("\"stop_reason\":\"tool_use\"")
+        assert anth_txt.contains("event: message_stop")
+    }
+}

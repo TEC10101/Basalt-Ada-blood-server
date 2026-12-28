@@ -76,6 +76,11 @@ priv struct StreamEmitState {
     anth_used_tool: bool
 }
 
+priv const TOOL_ARG_CHUNK_BYTES: u64 = 8_192u64
+priv const PULL_MAX_EMIT_BYTES: u64 = 32_768u64
+priv const PULL_MAX_SILENT_STEPS: u64 = 32u64
+priv const PULL_MAX_SILENT_NS: u64 = 500_000_000u64
+
 priv struct ActiveFlight {
     request_id: u64
     engine_handle: u64
@@ -89,6 +94,9 @@ priv struct ActiveFlight {
     mon_output: std.bytes.Bytes
     mon_reasoning: std.bytes.Bytes
     mon_tools: Vec<MonitorToolCall>
+    pending_sse: std.bytes.Bytes
+    pending_sse_pos: u64
+    pending_done: bool
 }
 
 priv struct ServerMetrics {
@@ -413,59 +421,205 @@ priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
     }
 }
 
+priv fn next_utf8_chunk_end(s: str, start: u64, max_bytes: u64) -> u64 {
+    let n = s.len()
+    if start >= n { return n }
+    let target = if start + max_bytes < n { start + max_bytes } else { n }
+    if target >= n { return n }
+    let cut = s.floor_char_boundary(target)
+    if cut > start { return cut }
+    // Single scalar wider than `max_bytes`: advance by one full UTF-8 codepoint.
+    let dec = std.text.decode_char(s, start)
+    let step = start + dec.len
+    if step > start && step <= n { step } else { n }
+}
+
+priv fn write_openai_tool_call_chunked(
+    mut dst: std.bytes.Bytes,
+    fl: StreamEmitState,
+    cid: str,
+    name: str,
+    args_json: str,
+) {
+    let args_bytes: [u8] = args_json
+    if args_bytes.len() <= TOOL_ARG_CHUNK_BYTES {
+        write_openai_chat_sse_tool_call(
+            mut dst,
+            fl.req_id_str,
+            fl.created,
+            fl.model,
+            fl.tool_index,
+            cid,
+            name,
+            args_bytes,
+        )
+        return
+    }
+    let first_end = next_utf8_chunk_end(args_json, 0u64, TOOL_ARG_CHUNK_BYTES)
+    write_openai_chat_sse_tool_call(
+        mut dst,
+        fl.req_id_str,
+        fl.created,
+        fl.model,
+        fl.tool_index,
+        cid,
+        name,
+        args_bytes[0u64..first_end],
+    )
+    let pos: u64 = first_end
+    while pos < args_bytes.len() {
+        let next_end = next_utf8_chunk_end(args_json, pos, TOOL_ARG_CHUNK_BYTES)
+        write_openai_chat_sse_tool_call_args_delta(
+            mut dst,
+            fl.req_id_str,
+            fl.created,
+            fl.model,
+            fl.tool_index,
+            args_bytes[pos..next_end],
+        )
+        pos = next_end
+    }
+}
+
+priv fn write_anthropic_tool_call_chunked(
+    mut dst: std.bytes.Bytes,
+    block_idx: u64,
+    cid: str,
+    name: str,
+    args_json: str,
+) {
+    write_anthropic_sse_block_start(mut dst, block_idx, b"tool_use", cid, name)
+    let args_bytes: [u8] = args_json
+    if args_bytes.len() <= TOOL_ARG_CHUNK_BYTES {
+        write_anthropic_sse_delta(mut dst, block_idx, b"input_json_delta", b"partial_json", args_bytes)
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < args_bytes.len() {
+        let next_end = next_utf8_chunk_end(args_json, pos, TOOL_ARG_CHUNK_BYTES)
+        write_anthropic_sse_delta(mut dst, block_idx, b"input_json_delta", b"partial_json", args_bytes[pos..next_end])
+        pos = next_end
+    }
+}
+
+/// Drains up to `PULL_MAX_EMIT_BYTES` from `pending[pos..]` into `out`, preferring SSE `\n\n`
+/// event boundaries so every `Exchange.pull` step stays well below `pkg/http`'s outbound queue cap.
+priv fn drain_pending_sse(mut pending: std.bytes.Bytes, mut pos: u64, mut out: std.bytes.Bytes) {
+    let total = pending.len()
+    if pos >= total {
+        pending.clear()
+        pos = 0u64
+        return
+    }
+    let rem = total - pos
+    let budget: u64 = if out.len() < PULL_MAX_EMIT_BYTES { PULL_MAX_EMIT_BYTES - out.len() } else { 0u64 }
+    if budget == 0u64 { return }
+    let end: u64 = if rem <= budget {
+        total
+    } else {
+        let limit = pos + budget
+        let buf = pending.view_of()
+        // Scan backward for the last `\n\n` event terminator within `pos..limit`.
+        let split: u64 = 0u64
+        let i: u64 = limit
+        while i >= pos + 2u64 {
+            if buf[i - 2u64] == '\n' && buf[i - 1u64] == '\n' {
+                split = i
+                break
+            }
+            i -= 1u64
+        }
+        if split > pos {
+            split
+        } else {
+            // Single SSE frame exceeds remaining budget: emit that one complete frame if `out` is empty,
+            // otherwise defer to the next pull where `out` starts empty.
+            if out.len() > 0u64 {
+                return
+            }
+            let fwd = std.bytes.find(pending, pos, total, b"\n\n")
+            if fwd < total { fwd + 2u64 } else { limit }
+        }
+    }
+    out.push_bytes(pending.view_range(pos, end))
+    pos = end
+    if pos >= total {
+        pending.clear()
+        pos = 0u64
+    }
+}
+
+/// Emits one parsed output channel slice into OpenAI or Anthropic SSE format.
+/// Large tool calls (and any subsequent events while `pending_sse` is non-empty) are staged into
+/// `pending_sse` in UTF-8-safe `<= 8 KiB` chunks so `Exchange.pull` never overflows `pkg/http`'s queue.
 priv fn emit_parsed_channel_to_sse(
     mut fl: StreamEmitState,
     ch: basalt_blood.chat.ChannelKind,
     sl: [u8],
     mut out: std.bytes.Bytes,
+    mut pending_sse: std.bytes.Bytes,
+    pending_sse_pos: u64,
     mut mon_output: std.bytes.Bytes,
     mut mon_reasoning: std.bytes.Bytes,
     mut mon_tools: Vec<MonitorToolCall>,
 ) {
     if sl.len() == 0u64 { return }
+    let has_queued = pending_sse_pos < pending_sse.len()
     match fl.kind {
         .OpenAiChat => {
             match ch {
                 .Reasoning => {
                     push_capped_bytes(mut mon_reasoning, sl)
-                    write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                    if has_queued {
+                        write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                    } else {
+                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                    }
                 }
                 .Content => {
                     push_capped_bytes(mut mon_output, sl)
-                    write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                    if has_queued {
+                        write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                    } else {
+                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                    }
                 }
                 .ToolCallJson => {
                     if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
                         let cid = "call_${fl.flight_id}_${fl.tool_index}"
                         if mon_tools.len() < 32u64 {
+                            let (mon_args, _) = truncate_utf8_capped(tc.arguments_json, 32_768u64)
                             mon_tools.push(MonitorToolCall {
                                 id: cid.clone(),
                                 name: tc.name.clone(),
-                                arguments: tc.arguments_json.clone(),
+                                arguments: mon_args,
                             })
                         }
-                        write_openai_chat_sse_tool_call(
-                            mut out,
-                            fl.req_id_str,
-                            fl.created,
-                            fl.model,
-                            fl.tool_index,
-                            cid,
-                            tc.name,
-                            tc.arguments_json,
-                        )
+                        if has_queued || tc.arguments_json.len() > TOOL_ARG_CHUNK_BYTES {
+                            write_openai_tool_call_chunked(mut pending_sse, fl, cid, tc.name, tc.arguments_json)
+                        } else {
+                            write_openai_tool_call_chunked(mut out, fl, cid, tc.name, tc.arguments_json)
+                        }
                         fl.tool_index += 1u64
                     } else {
                         let clean = basalt_blood.chat.unmark_str(sl)
                         push_capped_bytes(mut mon_output, clean)
-                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                        if has_queued || clean.len() > TOOL_ARG_CHUNK_BYTES {
+                            write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                        } else {
+                            write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                        }
                     }
                 }
             }
         }
         .OpenAiCompletion => {
             push_capped_bytes(mut mon_output, sl)
-            write_openai_completion_sse(mut out, fl.req_id_str, fl.created, fl.model, sl, b"")
+            if has_queued {
+                write_openai_completion_sse(mut pending_sse, fl.req_id_str, fl.created, fl.model, sl, b"")
+            } else {
+                write_openai_completion_sse(mut out, fl.req_id_str, fl.created, fl.model, sl, b"")
+            }
         }
         .AnthropicMessages => {
             match ch {
@@ -473,44 +627,77 @@ priv fn emit_parsed_channel_to_sse(
                     push_capped_bytes(mut mon_reasoning, sl)
                     if !(fl.anth_open_kind is .Thinking) {
                         if !(fl.anth_open_kind is .None) {
-                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            if has_queued {
+                                write_anthropic_sse_block_stop(mut pending_sse, fl.anth_block_idx)
+                            } else {
+                                write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            }
                             fl.anth_block_idx += 1u64
                         }
-                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"thinking", b"", b"")
+                        if has_queued {
+                            write_anthropic_sse_block_start(mut pending_sse, fl.anth_block_idx, b"thinking", b"", b"")
+                        } else {
+                            write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"thinking", b"", b"")
+                        }
                         fl.anth_open_kind = .Thinking
                     }
-                    write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    if has_queued {
+                        write_anthropic_sse_delta(mut pending_sse, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    } else {
+                        write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    }
                 }
                 .Content => {
                     push_capped_bytes(mut mon_output, sl)
                     if !(fl.anth_open_kind is .Text) {
                         if !(fl.anth_open_kind is .None) {
-                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            if has_queued {
+                                write_anthropic_sse_block_stop(mut pending_sse, fl.anth_block_idx)
+                            } else {
+                                write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            }
                             fl.anth_block_idx += 1u64
                         }
-                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"text", b"", b"")
+                        if has_queued {
+                            write_anthropic_sse_block_start(mut pending_sse, fl.anth_block_idx, b"text", b"", b"")
+                        } else {
+                            write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"text", b"", b"")
+                        }
                         fl.anth_open_kind = .Text
                     }
-                    write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"text_delta", b"text", sl)
+                    if has_queued {
+                        write_anthropic_sse_delta(mut pending_sse, fl.anth_block_idx, b"text_delta", b"text", sl)
+                    } else {
+                        write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"text_delta", b"text", sl)
+                    }
                 }
                 .ToolCallJson => {
                     if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
+                        let stage_queued = has_queued || tc.arguments_json.len() > TOOL_ARG_CHUNK_BYTES
                         if !(fl.anth_open_kind is .None) {
-                            write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            if stage_queued {
+                                write_anthropic_sse_block_stop(mut pending_sse, fl.anth_block_idx)
+                            } else {
+                                write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
+                            }
                             fl.anth_block_idx += 1u64
                         }
                         let cid = "toolu_${fl.flight_id}_${fl.tool_index}"
                         fl.tool_index += 1u64
                         fl.anth_used_tool = true
                         if mon_tools.len() < 32u64 {
+                            let (mon_args, _) = truncate_utf8_capped(tc.arguments_json, 32_768u64)
                             mon_tools.push(MonitorToolCall {
                                 id: cid.clone(),
                                 name: tc.name.clone(),
-                                arguments: tc.arguments_json.clone(),
+                                arguments: mon_args,
                             })
                         }
-                        write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"tool_use", cid, tc.name)
-                        write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"input_json_delta", b"partial_json", tc.arguments_json)
+                        if stage_queued {
+                            write_anthropic_tool_call_chunked(mut pending_sse, fl.anth_block_idx, cid, tc.name, tc.arguments_json)
+                        } else {
+                            write_anthropic_tool_call_chunked(mut out, fl.anth_block_idx, cid, tc.name, tc.arguments_json)
+                        }
                         fl.anth_open_kind = .ToolUse
                     }
                 }
@@ -1291,6 +1478,9 @@ priv fn handle_exchange_request(
                     mon_output: std.bytes.Bytes.with_capacity(256u64),
                     mon_reasoning: std.bytes.Bytes.with_capacity(256u64),
                     mon_tools: [],
+                    pending_sse: std.bytes.Bytes.new(),
+                    pending_sse_pos: 0u64,
+                    pending_done: false,
                 }
                 st.flights.insert(id, move fl)
                 st.req_to_flight.insert(meta.request_id, id)
@@ -1334,6 +1524,9 @@ priv fn handle_exchange_pull(
         mon_output,
         mon_reasoning,
         mon_tools,
+        pending_sse,
+        pending_sse_pos,
+        pending_done,
     } = move fl
 
     if !sent_header {
@@ -1349,187 +1542,345 @@ priv fn handle_exchange_pull(
         }
     }
 
-    match basalt_blood.engine.Engine.next_step(engine_handle) {
-        .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, .. } => {
-            let now_ns = std.perf.now_ns()
-            let observe_ttft = !got_first_token
-            if observe_ttft {
-                got_first_token = true
-                first_token_ns = now_ns
-            }
-            if emit.kind is .OpenAiCompletion {
-                push_capped_bytes(mut mon_output, text)
-                write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, text, b"")
-            } else {
-                parser.feed(text) { ch, sl =>
-                    emit_parsed_channel_to_sse(mut emit, ch, sl, mut out, mut mon_output, mut mon_reasoning, mut mon_tools)
-                }
-            }
-            let rid_copy = emit.req_id_str.clone()
-            let updated = ActiveFlight {
-                request_id,
-                engine_handle,
-                sent_header,
-                started_ns,
-                first_token_ns,
-                got_first_token,
-                prompt_tokens_est,
-                emit,
-                parser,
-                mon_output,
-                mon_reasoning,
-                mon_tools,
-            }
-            std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                if observe_ttft {
-                    let dt_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
-                    st.m.ttft_seconds.observe(dt_s)
-                }
-                ui_note_tokens(mut st.ui, rid_copy, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
-                st.flights.insert(fid, move updated)
-            }
-            .More
+    // Drain any staged large SSE frames first (strictly bounded below pkg/http's outbound queue cap).
+    if pending_sse_pos < pending_sse.len() {
+        drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+        if pending_done && pending_sse_pos >= pending_sse.len() {
+            return .Done
         }
-        .Done {
-            finish_reason,
-            prompt_tokens,
-            completion_tokens,
-            prompt_ms,
-            decode_ms,
-            reused_tokens,
-            expert_hits,
-            expert_lookups,
-            expert_offloaded,
-            expert_file_reads,
-            drafts_offered,
-            drafts_accepted,
-            draft_windows,
-        } => {
-            if !(emit.kind is .OpenAiCompletion) {
-                parser.finish { ch, sl =>
-                    emit_parsed_channel_to_sse(mut emit, ch, sl, mut out, mut mon_output, mut mon_reasoning, mut mon_tools)
+        let updated = ActiveFlight {
+            request_id,
+            engine_handle,
+            sent_header,
+            started_ns,
+            first_token_ns,
+            got_first_token,
+            prompt_tokens_est,
+            emit,
+            parser,
+            mon_output,
+            mon_reasoning,
+            mon_tools,
+            pending_sse,
+            pending_sse_pos,
+            pending_done,
+        }
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            st.flights.insert(fid, move updated)
+        }
+        return .More
+    }
+
+    if pending_done {
+        return .Done
+    }
+
+    // Step the engine until we produce outbound SSE bytes, finish, or reach the silent-buffering
+    // yield budget (so pkg/http's EXCHANGE_MAX_EMPTY_PULLS=64 spin guard can never disconnect
+    // a stream while buffering a large tool call or long reasoning tag).
+    let pull_t0 = std.perf.now_ns()
+    let silent_steps: u64 = 0u64
+    loop {
+        match basalt_blood.engine.Engine.next_step(engine_handle) {
+            .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, .. } => {
+                let now_ns = std.perf.now_ns()
+                let observe_ttft = !got_first_token
+                if observe_ttft {
+                    got_first_token = true
+                    first_token_ns = now_ns
+                }
+                if emit.kind is .OpenAiCompletion {
+                    push_capped_bytes(mut mon_output, text)
+                    write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, text, b"")
+                } else {
+                    parser.feed(text) { ch, sl =>
+                        emit_parsed_channel_to_sse(
+                            mut emit,
+                            ch,
+                            sl,
+                            mut out,
+                            mut pending_sse,
+                            pending_sse_pos,
+                            mut mon_output,
+                            mut mon_reasoning,
+                            mut mon_tools,
+                        )
+                    }
+                }
+                if pending_sse_pos < pending_sse.len() {
+                    drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+                }
+                let rid_copy = emit.req_id_str.clone()
+                std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    if observe_ttft {
+                        let dt_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                        st.m.ttft_seconds.observe(dt_s)
+                    }
+                    ui_note_tokens(mut st.ui, rid_copy, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
+                }
+                if out.len() > 0u64 || pending_sse_pos < pending_sse.len() {
+                    let updated = ActiveFlight {
+                        request_id,
+                        engine_handle,
+                        sent_header,
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        prompt_tokens_est,
+                        emit,
+                        parser,
+                        mon_output,
+                        mon_reasoning,
+                        mon_tools,
+                        pending_sse,
+                        pending_sse_pos,
+                        pending_done,
+                    }
+                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                        st.flights.insert(fid, move updated)
+                    }
+                    return .More
+                }
+                silent_steps += 1u64
+                if silent_steps >= PULL_MAX_SILENT_STEPS || (now_ns - pull_t0) >= PULL_MAX_SILENT_NS {
+                    // Emit a standard WHATWG SSE comment keepalive so pkg/http resets empty_pulls,
+                    // reverse proxies stay alive, and the reactor remains responsive to other requests.
+                    out.push_bytes(b": keep-alive\n\n")
+                    let updated = ActiveFlight {
+                        request_id,
+                        engine_handle,
+                        sent_header,
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        prompt_tokens_est,
+                        emit,
+                        parser,
+                        mon_output,
+                        mon_reasoning,
+                        mon_tools,
+                        pending_sse,
+                        pending_sse_pos,
+                        pending_done,
+                    }
+                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                        st.flights.insert(fid, move updated)
+                    }
+                    return .More
                 }
             }
-            let eff_fr: str = if emit.tool_index > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
-            match emit.kind {
-                .OpenAiChat => {
-                    write_openai_chat_sse_final_with_usage(
-                        mut out,
-                        emit.req_id_str,
-                        emit.created,
-                        emit.model,
-                        eff_fr,
+            .Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                prompt_ms,
+                decode_ms,
+                reused_tokens,
+                expert_hits,
+                expert_lookups,
+                expert_offloaded,
+                expert_file_reads,
+                drafts_offered,
+                drafts_accepted,
+                draft_windows,
+            } => {
+                if !(emit.kind is .OpenAiCompletion) {
+                    parser.finish { ch, sl =>
+                        emit_parsed_channel_to_sse(
+                            mut emit,
+                            ch,
+                            sl,
+                            mut out,
+                            mut pending_sse,
+                            pending_sse_pos,
+                            mut mon_output,
+                            mut mon_reasoning,
+                            mut mon_tools,
+                        )
+                    }
+                }
+                let eff_fr: str = if emit.tool_index > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
+                let stage_final = pending_sse_pos < pending_sse.len() || out.len() >= PULL_MAX_EMIT_BYTES
+                match emit.kind {
+                    .OpenAiChat => {
+                        if stage_final {
+                            write_openai_chat_sse_final_with_usage(
+                                mut pending_sse,
+                                emit.req_id_str,
+                                emit.created,
+                                emit.model,
+                                eff_fr,
+                                prompt_tokens,
+                                reused_tokens,
+                                completion_tokens,
+                                prompt_ms,
+                                decode_ms,
+                                emit.include_usage,
+                            )
+                        } else {
+                            write_openai_chat_sse_final_with_usage(
+                                mut out,
+                                emit.req_id_str,
+                                emit.created,
+                                emit.model,
+                                eff_fr,
+                                prompt_tokens,
+                                reused_tokens,
+                                completion_tokens,
+                                prompt_ms,
+                                decode_ms,
+                                emit.include_usage,
+                            )
+                        }
+                    }
+                    .OpenAiCompletion => {
+                        if stage_final {
+                            write_openai_completion_sse(mut pending_sse, emit.req_id_str, emit.created, emit.model, b"", finish_reason)
+                            pending_sse.push_bytes(b"data: [DONE]\n\n")
+                        } else {
+                            write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, b"", finish_reason)
+                            out.push_bytes(b"data: [DONE]\n\n")
+                        }
+                    }
+                    .AnthropicMessages => {
+                        if !(emit.anth_open_kind is .None) {
+                            if stage_final {
+                                write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                            } else {
+                                write_anthropic_sse_block_stop(mut out, emit.anth_block_idx)
+                            }
+                        }
+                        let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool)
+                        if stage_final {
+                            write_anthropic_sse_finish(mut pending_sse, stop_r, prompt_tokens, completion_tokens)
+                        } else {
+                            write_anthropic_sse_finish(mut out, stop_r, prompt_tokens, completion_tokens)
+                        }
+                    }
+                }
+                basalt_blood.engine.Engine.release(engine_handle)
+                engine_handle = 0u64
+                let end_ms = unix_now_ms()
+                let end_ns = std.perf.now_ns()
+                let out_str = std.text.from_utf8_lossy(mon_output.view_of())
+                let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
+                let still_draining = pending_sse_pos < pending_sse.len()
+                if still_draining {
+                    drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+                }
+                let more_pending = pending_sse_pos < pending_sse.len()
+                let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    if !more_pending {
+                        let _ = st.req_to_flight.remove(request_id)
+                        st.m.active_streams.dec()
+                    }
+                    st.m.prompt_tokens_total.add(prompt_tokens.to_u64())
+                    st.m.completion_tokens_total.add(completion_tokens.to_u64())
+                    let prev = st.ui.next_log_id
+                    ui_finish_request(mut st.ui, FinishReqInfo {
+                        req_id: emit.req_id_str.clone(),
+                        path: emit.path.clone(),
+                        api: api_kind_name(emit.kind),
+                        model: emit.model.clone(),
+                        http_status: 200u16,
+                        finish_reason: eff_fr,
+                        error_msg: "",
                         prompt_tokens,
                         reused_tokens,
                         completion_tokens,
                         prompt_ms,
                         decode_ms,
-                        emit.include_usage,
-                    )
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        expert_hits,
+                        expert_lookups,
+                        expert_offloaded,
+                        expert_file_reads,
+                        drafts_offered,
+                        drafts_accepted,
+                        draft_windows,
+                        output_text: out_str,
+                        reasoning_text: rea_str,
+                        response_json: "",
+                        tool_calls: move mon_tools,
+                        now_ms: end_ms,
+                        now_ns: end_ns,
+                    })
+                    prev
                 }
-                .OpenAiCompletion => {
-                    write_openai_completion_sse(mut out, emit.req_id_str, emit.created, emit.model, b"", finish_reason)
-                    out.push_bytes(b"data: [DONE]\n\n")
-                }
-                .AnthropicMessages => {
-                    if !(emit.anth_open_kind is .None) {
-                        write_anthropic_sse_block_stop(mut out, emit.anth_block_idx)
+                let info_after = basalt_blood.engine.Engine.info()
+                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                if more_pending {
+                    let updated = ActiveFlight {
+                        request_id,
+                        engine_handle,
+                        sent_header,
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        prompt_tokens_est,
+                        emit,
+                        parser,
+                        mon_output,
+                        mon_reasoning,
+                        mon_tools: [],
+                        pending_sse,
+                        pending_sse_pos,
+                        pending_done: true,
                     }
-                    let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool)
-                    write_anthropic_sse_finish(mut out, stop_r, prompt_tokens, completion_tokens)
+                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                        st.flights.insert(fid, move updated)
+                    }
+                    return .More
                 }
+                return .Done
             }
-            basalt_blood.engine.Engine.release(engine_handle)
-            let end_ms = unix_now_ms()
-            let end_ns = std.perf.now_ns()
-            let out_str = std.text.from_utf8_lossy(mon_output.view_of())
-            let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
-            let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                let _ = st.req_to_flight.remove(request_id)
-                st.m.active_streams.dec()
-                st.m.prompt_tokens_total.add(prompt_tokens.to_u64())
-                st.m.completion_tokens_total.add(completion_tokens.to_u64())
-                let prev = st.ui.next_log_id
-                ui_finish_request(mut st.ui, FinishReqInfo {
-                    req_id: emit.req_id_str,
-                    path: emit.path,
-                    api: api_kind_name(emit.kind),
-                    model: emit.model,
-                    http_status: 200u16,
-                    finish_reason: eff_fr,
-                    error_msg: "",
-                    prompt_tokens,
-                    reused_tokens,
-                    completion_tokens,
-                    prompt_ms,
-                    decode_ms,
-                    started_ns,
-                    first_token_ns,
-                    got_first_token,
-                    expert_hits,
-                    expert_lookups,
-                    expert_offloaded,
-                    expert_file_reads,
-                    drafts_offered,
-                    drafts_accepted,
-                    draft_windows,
-                    output_text: out_str,
-                    reasoning_text: rea_str,
-                    response_json: "",
-                    tool_calls: move mon_tools,
-                    now_ms: end_ms,
-                    now_ns: end_ns,
-                })
-                prev
+            .Failed { message } => {
+                out.push_bytes(b"event: error\ndata: ")
+                out.push_str(format_error_json("engine_error", message))
+                out.push_bytes(b"\n\n")
+                basalt_blood.engine.Engine.release(engine_handle)
+                let end_ms = unix_now_ms()
+                let end_ns = std.perf.now_ns()
+                let out_str = std.text.from_utf8_lossy(mon_output.view_of())
+                let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
+                let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    let _ = st.req_to_flight.remove(request_id)
+                    st.m.active_streams.dec()
+                    let prev = st.ui.next_log_id
+                    ui_finish_request(mut st.ui, FinishReqInfo {
+                        req_id: emit.req_id_str,
+                        path: emit.path,
+                        api: api_kind_name(emit.kind),
+                        model: emit.model,
+                        http_status: 500u16,
+                        finish_reason: "error",
+                        error_msg: message,
+                        prompt_tokens: prompt_tokens_est,
+                        completion_tokens: 0u32,
+                        prompt_ms: 0.0,
+                        decode_ms: 0.0,
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        expert_hits: 0i64,
+                        expert_lookups: 0i64,
+                        expert_offloaded: 0i64,
+                        expert_file_reads: 0i64,
+                        output_text: out_str,
+                        reasoning_text: rea_str,
+                        response_json: "",
+                        tool_calls: move mon_tools,
+                        now_ms: end_ms,
+                        now_ns: end_ns,
+                    })
+                    prev
+                }
+                let info_after = basalt_blood.engine.Engine.info()
+                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                return .Done
             }
-            let info_after = basalt_blood.engine.Engine.info()
-            publish_ui_updates(rt, info_after, true, .Some(prev_log))
-            .Done
-        }
-        .Failed { message } => {
-            out.push_bytes(b"event: error\ndata: ")
-            out.push_str(format_error_json("engine_error", message))
-            out.push_bytes(b"\n\n")
-            basalt_blood.engine.Engine.release(engine_handle)
-            let end_ms = unix_now_ms()
-            let end_ns = std.perf.now_ns()
-            let out_str = std.text.from_utf8_lossy(mon_output.view_of())
-            let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
-            let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                let _ = st.req_to_flight.remove(request_id)
-                st.m.active_streams.dec()
-                let prev = st.ui.next_log_id
-                ui_finish_request(mut st.ui, FinishReqInfo {
-                    req_id: emit.req_id_str,
-                    path: emit.path,
-                    api: api_kind_name(emit.kind),
-                    model: emit.model,
-                    http_status: 500u16,
-                    finish_reason: "error",
-                    error_msg: message,
-                    prompt_tokens: prompt_tokens_est,
-                    completion_tokens: 0u32,
-                    prompt_ms: 0.0,
-                    decode_ms: 0.0,
-                    started_ns,
-                    first_token_ns,
-                    got_first_token,
-                    expert_hits: 0i64,
-                    expert_lookups: 0i64,
-                    expert_offloaded: 0i64,
-                    expert_file_reads: 0i64,
-                    output_text: out_str,
-                    reasoning_text: rea_str,
-                    response_json: "",
-                    tool_calls: move mon_tools,
-                    now_ms: end_ms,
-                    now_ns: end_ns,
-                })
-                prev
-            }
-            let info_after = basalt_blood.engine.Engine.info()
-            publish_ui_updates(rt, info_after, true, .Some(prev_log))
-            .Done
         }
     }
 }
@@ -1552,8 +1903,13 @@ priv fn handle_exchange_close(
         }
     }
     if abandoned is .Some(fl) {
-        basalt_blood.engine.Engine.cancel(fl.engine_handle)
-        basalt_blood.engine.Engine.release(fl.engine_handle)
+        if fl.engine_handle != 0u64 {
+            basalt_blood.engine.Engine.cancel(fl.engine_handle)
+            basalt_blood.engine.Engine.release(fl.engine_handle)
+        }
+        if fl.pending_done {
+            return
+        }
         let end_ms = unix_now_ms()
         let end_ns = std.perf.now_ns()
         let out_str = std.text.from_utf8_lossy(fl.mon_output.view_of())
