@@ -434,6 +434,59 @@ priv fn next_utf8_chunk_end(s: str, start: u64, max_bytes: u64) -> u64 {
     if step > start && step <= n { step } else { n }
 }
 
+priv fn next_utf8_bytes_chunk_end(buf: [u8], start: u64, max_bytes: u64) -> u64 {
+    let n = buf.len()
+    if start >= n { return n }
+    let target = if start + max_bytes < n { start + max_bytes } else { n }
+    if target >= n { return n }
+    // Back up past any UTF-8 continuation bytes (`10xxxxxx`) so multi-byte scalars are never split.
+    let cut = target
+    while cut > start && (buf[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    if cut > start { return cut }
+    // Single codepoint wider than `max_bytes`: advance to the end of that codepoint.
+    let fwd = start + 1u64
+    while fwd < n && (buf[fwd] & 0xC0u8) == 0x80u8 {
+        fwd += 1u64
+    }
+    fwd
+}
+
+priv fn write_openai_text_chunked(
+    mut dst: std.bytes.Bytes,
+    fl: StreamEmitState,
+    is_reasoning: bool,
+    data: [u8],
+) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let next_end = next_utf8_bytes_chunk_end(data, pos, TOOL_ARG_CHUNK_BYTES)
+        let piece = data[pos..next_end]
+        if is_reasoning {
+            write_openai_chat_sse_delta(mut dst, fl.req_id_str, fl.created, fl.model, false, b"", piece, b"")
+        } else {
+            write_openai_chat_sse_delta(mut dst, fl.req_id_str, fl.created, fl.model, false, piece, b"", b"")
+        }
+        pos = next_end
+    }
+}
+
+priv fn write_anthropic_text_chunked(
+    mut dst: std.bytes.Bytes,
+    block_idx: u64,
+    delta_type: [u8],
+    field_name: [u8],
+    data: [u8],
+) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let next_end = next_utf8_bytes_chunk_end(data, pos, TOOL_ARG_CHUNK_BYTES)
+        write_anthropic_sse_delta(mut dst, block_idx, delta_type, field_name, data[pos..next_end])
+        pos = next_end
+    }
+}
+
 priv fn write_openai_tool_call_chunked(
     mut dst: std.bytes.Bytes,
     fl: StreamEmitState,
@@ -570,16 +623,16 @@ priv fn emit_parsed_channel_to_sse(
             match ch {
                 .Reasoning => {
                     push_capped_bytes(mut mon_reasoning, sl)
-                    if has_queued {
-                        write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                    if has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES {
+                        write_openai_text_chunked(mut pending_sse, fl, true, sl)
                     } else {
                         write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
                     }
                 }
                 .Content => {
                     push_capped_bytes(mut mon_output, sl)
-                    if has_queued {
-                        write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                    if has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES {
+                        write_openai_text_chunked(mut pending_sse, fl, false, sl)
                     } else {
                         write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
                     }
@@ -605,7 +658,7 @@ priv fn emit_parsed_channel_to_sse(
                         let clean = basalt_blood.chat.unmark_str(sl)
                         push_capped_bytes(mut mon_output, clean)
                         if has_queued || clean.len() > TOOL_ARG_CHUNK_BYTES {
-                            write_openai_chat_sse_delta(mut pending_sse, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                            write_openai_text_chunked(mut pending_sse, fl, false, clean)
                         } else {
                             write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
                         }
@@ -625,48 +678,50 @@ priv fn emit_parsed_channel_to_sse(
             match ch {
                 .Reasoning => {
                     push_capped_bytes(mut mon_reasoning, sl)
+                    let stage_queued = has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES
                     if !(fl.anth_open_kind is .Thinking) {
                         if !(fl.anth_open_kind is .None) {
-                            if has_queued {
+                            if stage_queued {
                                 write_anthropic_sse_block_stop(mut pending_sse, fl.anth_block_idx)
                             } else {
                                 write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
                             }
                             fl.anth_block_idx += 1u64
                         }
-                        if has_queued {
+                        if stage_queued {
                             write_anthropic_sse_block_start(mut pending_sse, fl.anth_block_idx, b"thinking", b"", b"")
                         } else {
                             write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"thinking", b"", b"")
                         }
                         fl.anth_open_kind = .Thinking
                     }
-                    if has_queued {
-                        write_anthropic_sse_delta(mut pending_sse, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    if stage_queued {
+                        write_anthropic_text_chunked(mut pending_sse, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
                     } else {
                         write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"thinking_delta", b"thinking", sl)
                     }
                 }
                 .Content => {
                     push_capped_bytes(mut mon_output, sl)
+                    let stage_queued = has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES
                     if !(fl.anth_open_kind is .Text) {
                         if !(fl.anth_open_kind is .None) {
-                            if has_queued {
+                            if stage_queued {
                                 write_anthropic_sse_block_stop(mut pending_sse, fl.anth_block_idx)
                             } else {
                                 write_anthropic_sse_block_stop(mut out, fl.anth_block_idx)
                             }
                             fl.anth_block_idx += 1u64
                         }
-                        if has_queued {
+                        if stage_queued {
                             write_anthropic_sse_block_start(mut pending_sse, fl.anth_block_idx, b"text", b"", b"")
                         } else {
                             write_anthropic_sse_block_start(mut out, fl.anth_block_idx, b"text", b"", b"")
                         }
                         fl.anth_open_kind = .Text
                     }
-                    if has_queued {
-                        write_anthropic_sse_delta(mut pending_sse, fl.anth_block_idx, b"text_delta", b"text", sl)
+                    if stage_queued {
+                        write_anthropic_text_chunked(mut pending_sse, fl.anth_block_idx, b"text_delta", b"text", sl)
                     } else {
                         write_anthropic_sse_delta(mut out, fl.anth_block_idx, b"text_delta", b"text", sl)
                     }

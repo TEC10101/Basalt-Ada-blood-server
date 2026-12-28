@@ -586,5 +586,19 @@ test "BasaltExchange streams 100-line write and 1KB..128KB tool arguments cleanl
         assert anth_txt.contains("\"type\":\"input_json_delta\"")
         assert anth_txt.contains("\"stop_reason\":\"tool_use\"")
         assert anth_txt.contains("event: message_stop")
+
+        // 5. Large (> 64 KB) malformed tool call falls back to chunked delta.content without overflowing pkg/http
+        let r_bad_big = srv.call(http.TestReq.post("/v1/chat/completions").body_json(
+            "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[$write_tool],\"messages\":[{\"role\":\"user\",\"content\":\"sim_bad_tool_64kb\"}]}"
+        ))
+        assert r_bad_big.status == 200u16
+        let s_bad_big = reassemble_openai_sse(r_bad_big.body_text()?)?
+        assert s_bad_big.saw_done
+        assert s_bad_big.saw_usage
+        assert s_bad_big.finish_reason == "stop"
+        assert s_bad_big.call_chunks == 0u64
+        assert s_bad_big.max_event_bytes < 60_000u64
+        assert s_bad_big.content.len() >= 65_536u64
+        assert s_bad_big.content.contains("日本語 🚀")
     }
 }

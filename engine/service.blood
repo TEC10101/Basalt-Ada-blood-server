@@ -300,6 +300,20 @@ priv fn default_sim_tokens(req: GenRequest) -> Vec<str> {
                 build_sized_sim_tool_tokens(4_096u64, 72u64)
             } else if req.prompt.contains("sim_tool_1kb") {
                 build_sized_sim_tool_tokens(1_024u64, 16u64)
+            } else if req.prompt.contains("sim_bad_tool_64kb") {
+                // Large malformed/truncated tool call (> 64 KiB) to verify chunked fallback to delta.content
+                let toks: Vec<str> = Vec.with_capacity<str>(72u64)
+                toks.push("</think>")
+                toks.push("<tool_call>\n<function=write>\n<parameter=content>\n")
+                let unit = "malformed line with quotes \"abc\" and unicode 日本語 🚀\n"
+                for _ in 0u64..66u64 {
+                    let b = std.bytes.Bytes.with_capacity(1088u64)
+                    for _ in 0u64..18u64 { b.push_str(unit) }
+                    toks.push(b.to_str() ?? "")
+                }
+                // Deliberately missing </parameter></function> before </tool_call>
+                toks.push("</tool_call>")
+                toks
             } else if req.prompt.contains("use_xml_tool") {
                 [
                     "Checking file.</think>",
