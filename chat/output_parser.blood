@@ -23,15 +23,18 @@ priv const TAG_CALL_CLOSE: [u8] = b"</tool_call>"
 pub fn has_control_marks(buf: [u8]) -> bool {
     let n = buf.len()
     if n < 4u64 { return false }
+    let limit = n - 3u64
     let i: u64 = 0u64
-    while i + 3u64 < n {
-        if buf[i] == 0xF3u8 && buf[i + 1u64] == 0xB0u8 && buf[i + 2u64] == 0xB8u8 {
-            let b3 = buf[i + 3u64]
+    while i < limit {
+        let p = buf.find_byte(i, limit, 0xF3u8)
+        if p >= limit { return false }
+        if buf[p + 1u64] == 0xB0u8 && buf[p + 2u64] == 0xB8u8 {
+            let b3 = buf[p + 3u64]
             if b3 == 0x81u8 || b3 == 0x82u8 || b3 == 0x87u8 || b3 == 0x88u8 {
                 return true
             }
         }
-        i += 1u64
+        i = p + 1u64
     }
     false
 }
@@ -116,8 +119,8 @@ pub fn StreamOutputParser.new(opts: ParserOpts) -> StreamOutputParser {
     StreamOutputParser {
         state: if opts.start_in_reasoning { .Reasoning } else { .Content },
         pending: std.bytes.Bytes.with_capacity(256u64),
-        tool_buf: std.bytes.Bytes.with_capacity(1024u64),
-        scratch: std.bytes.Bytes.with_capacity(256u64),
+        tool_buf: if opts.parse_tools { std.bytes.Bytes.with_capacity(1024u64) } else { std.bytes.Bytes.new() },
+        scratch: if opts.by_id { std.bytes.Bytes.with_capacity(64u64) } else { std.bytes.Bytes.new() },
         parse_tools: opts.parse_tools,
         by_id: opts.by_id,
         call_counter: 0u64,
@@ -549,7 +552,44 @@ pub fn StreamOutputParser.feed(
     delta: [u8],
     emit: (ChannelKind, [u8]) -> (),
 ) {
-    if delta.len() > 0u64 {
+    // Zero-copy fast path: when no partial tag bytes are buffered and `delta` contains no
+    // tag/mark lead byte (`0xF3` in by_id mode, `<` in plain-text mode), emit directly without
+    // copying into `p.pending` or running suffix/memmove scans.
+    if p.pending.len() == 0u64 {
+        let dlen = delta.len()
+        if dlen == 0u64 { return }
+        match p.state {
+            .Reasoning => {
+                if p.by_id {
+                    if delta.find_byte(0u64, dlen, 0xF3u8) >= dlen {
+                        emit(.Reasoning, delta)
+                        return
+                    }
+                } else if delta.find_byte(0u64, dlen, '<') >= dlen
+                    && delta.find_byte(0u64, dlen, 0xF3u8) >= dlen
+                {
+                    emit(.Reasoning, delta)
+                    return
+                }
+            }
+            .Content => {
+                if p.by_id {
+                    if delta.find_byte(0u64, dlen, 0xF3u8) >= dlen {
+                        emit(.Content, delta)
+                        return
+                    }
+                } else if delta.find_byte(0u64, dlen, '<') >= dlen
+                    && delta.find_byte(0u64, dlen, 0xF3u8) >= dlen
+                {
+                    if p.parse_tools { track_code_bytes(mut p, delta) }
+                    emit(.Content, delta)
+                    return
+                }
+            }
+            .ToolCall => ()
+        }
+        p.pending.push_bytes(delta)
+    } else if delta.len() > 0u64 {
         p.pending.push_bytes(delta)
     }
     let think_open_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_THINK_OPEN } else { TAG_THINK_OPEN }
@@ -659,7 +699,7 @@ pub fn StreamOutputParser.feed(
                 if pos_think < len && pos_think <= pos_call {
                     if pos_think > 0u64 {
                         let sl = p.pending.view_range(0u64, pos_think)
-                        if !p.by_id { track_code_bytes(mut p, sl) }
+                        if !p.by_id && p.parse_tools { track_code_bytes(mut p, sl) }
                         emit_clean_text(mut p.scratch, .Content, sl, emit)
                     }
                     p.pending.consume(pos_think + think_open_tag.len())
@@ -721,7 +761,7 @@ pub fn StreamOutputParser.feed(
                     let safe: u64 = len - hold
                     if safe > 0u64 {
                         let sl = p.pending.view_range(0u64, safe)
-                        if !p.by_id { track_code_bytes(mut p, sl) }
+                        if !p.by_id && p.parse_tools { track_code_bytes(mut p, sl) }
                         emit_clean_text(mut p.scratch, .Content, sl, emit)
                         p.pending.consume(safe)
                     }

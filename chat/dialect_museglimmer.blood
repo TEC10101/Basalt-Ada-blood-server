@@ -354,28 +354,18 @@ pub struct GlimmerStreamParser {
     json_answer: bool
     prev_word: bool
     recipient: str
-    tools: Vec<ToolDef>
 }
 
-pub fn GlimmerStreamParser.new(opts: DialectParserOpts, tools: [ToolDef]) -> GlimmerStreamParser {
-    let copied: Vec<ToolDef> = Vec.with_capacity<ToolDef>(tools.len())
-    for t in tools {
-        copied.push(ToolDef {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters_json: t.parameters_json.clone(),
-        })
-    }
+pub fn GlimmerStreamParser.new(opts: DialectParserOpts) -> GlimmerStreamParser {
     GlimmerStreamParser {
         state: .Header,
         buf: std.bytes.Bytes.with_capacity(512u64),
-        scratch: std.bytes.Bytes.with_capacity(256u64),
+        scratch: if opts.by_id { std.bytes.Bytes.with_capacity(64u64) } else { std.bytes.Bytes.new() },
         parse_tools: opts.parse_tools,
         by_id: opts.by_id,
         json_answer: opts.json_answer,
         prev_word: false,
         recipient: "",
-        tools: copied,
     }
 }
 
@@ -463,6 +453,9 @@ priv fn match_bare_header_at(buf: [u8], at: u64, msg_tag: [u8], prev_word: bool)
 }
 
 priv fn find_bare_header(buf: [u8], after: u64, msg_tag: [u8], prev_word: bool) -> Option<u64> {
+    if std.bytes.find(buf, after, buf.len(), msg_tag) >= buf.len() {
+        return .None
+    }
     let i = after
     while i < buf.len() {
         if match_bare_header_at(buf, i, msg_tag, prev_word) is .Some(_) {
@@ -663,7 +656,7 @@ priv fn find_glim_msg_end(buf: [u8], state: GlimState, start_tag: [u8], msg_tag:
     if found { .Some((best_i, best_n)) } else { .None }
 }
 
-priv fn glim_step(mut p: GlimmerStreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+priv fn glim_step(mut p: GlimmerStreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) -> bool {
     let start_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_GLIM_START } else { b"<|start|>" }
     let msg_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE } else { b"<|message|>" }
     let eom_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_GLIM_EOM } else { b"<|eom|>" }
@@ -741,7 +734,7 @@ priv fn glim_step(mut p: GlimmerStreamParser, emit: (ChannelKind, [u8]) -> ()) -
         .Call => {
             if find_glim_msg_end(buf, p.state, start_tag, msg_tag, eom_tag, eot_tag, false) is .Some((ei, en)) {
                 let body = glim_unmark_message(mut p.scratch, buf[0u64..ei], msg_tag, p.by_id)
-                let ok = push_glim_canonical_calls(body, p.tools, emit)
+                let ok = push_glim_canonical_calls(body, tools, emit)
                 if !ok && body.len() > 0u64 {
                     emit(.Content, body)
                 }
@@ -755,15 +748,33 @@ priv fn glim_step(mut p: GlimmerStreamParser, emit: (ChannelKind, [u8]) -> ()) -
     }
 }
 
-pub fn GlimmerStreamParser.feed(mut p: GlimmerStreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 {
+pub fn GlimmerStreamParser.feed(mut p: GlimmerStreamParser, delta: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if p.state is .Reasoning || p.state is .Content {
+            let sentinel: u8 = if p.by_id { 0xF3u8 } else { '<' }
+            let last = delta[n - 1u64]
+            if delta.find_byte(0u64, n, sentinel) >= n
+                && (delta.find_byte(0u64, n, '=') >= n || std.bytes.find(delta, 0u64, n, b"to=") >= n)
+                && !is_ascii_ws(last)
+                && last != 't'
+                && last != 'o'
+            {
+                p.prev_word = is_ascii_word(last)
+                emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+                return
+            }
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
         p.buf.push_bytes(delta)
     }
-    while glim_step(mut p, emit) {}
+    while glim_step(mut p, tools, emit) {}
 }
 
-pub fn GlimmerStreamParser.finish(mut p: GlimmerStreamParser, emit: (ChannelKind, [u8]) -> ()) {
-    while glim_step(mut p, emit) {}
+pub fn GlimmerStreamParser.finish(mut p: GlimmerStreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    while glim_step(mut p, tools, emit) {}
     let start_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_GLIM_START } else { b"<|start|>" }
     let msg_tag: [u8] = if p.by_id { basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE } else { b"<|message|>" }
     let buf = p.buf.view_of()
@@ -771,7 +782,7 @@ pub fn GlimmerStreamParser.finish(mut p: GlimmerStreamParser, emit: (ChannelKind
     match p.state {
         .Call => {
             let body = glim_unmark_message(mut p.scratch, buf, msg_tag, p.by_id)
-            let _ = push_glim_canonical_calls(body, p.tools, emit)
+            let _ = push_glim_canonical_calls(body, tools, emit)
         }
         .Reasoning => {
             emit(.Reasoning, glim_unmark_message(mut p.scratch, buf, msg_tag, p.by_id))

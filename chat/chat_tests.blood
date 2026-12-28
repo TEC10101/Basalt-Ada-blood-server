@@ -526,14 +526,13 @@ test "Muse Glimmer 1.5 template, by_id parser, bare headers, and schema-aware at
 
     let gp = DialectOutputParser.new(
         DialectParserOpts { format: .MuseGlimmer, parse_tools: true, by_id: true },
-        tools,
     )
     let r = std.bytes.Bytes.with_capacity(64u64)
     let c = std.bytes.Bytes.with_capacity(64u64)
     let calls: Vec<str> = []
     let raw = stream_b.view_of()
     for i in 0u64..raw.len() {
-        gp.feed(raw[i..(i + 1u64)]) { ch, sl =>
+        gp.feed(raw[i..(i + 1u64)], tools) { ch, sl =>
             match ch {
                 .Reasoning => r.push_bytes(sl)
                 .Content => c.push_bytes(sl)
@@ -541,7 +540,7 @@ test "Muse Glimmer 1.5 template, by_id parser, bare headers, and schema-aware at
             }
         }
     }
-    gp.finish(false) { ch, sl =>
+    gp.finish(false, tools) { ch, sl =>
         match ch {
             .Reasoning => r.push_bytes(sl)
             .Content => c.push_bytes(sl)
@@ -561,18 +560,17 @@ test "Muse Glimmer 1.5 template, by_id parser, bare headers, and schema-aware at
     // Bare header switching from reasoning to content without <|eom|>
     let gp_bare = DialectOutputParser.new(
         DialectParserOpts { format: .MuseGlimmer, parse_tools: true, by_id: false },
-        tools,
     )
     let r2 = std.bytes.Bytes.with_capacity(64u64)
     let c2 = std.bytes.Bytes.with_capacity(64u64)
-    gp_bare.feed(" to=self<|message|>Hmm to=user<|message|>Answer<|eot|>") { ch, sl =>
+    gp_bare.feed(" to=self<|message|>Hmm to=user<|message|>Answer<|eot|>", tools) { ch, sl =>
         match ch {
             .Reasoning => r2.push_bytes(sl)
             .Content => c2.push_bytes(sl)
             .ToolCallJson => ()
         }
     }
-    gp_bare.finish(false) { _, _ => () }
+    gp_bare.finish(false, tools) { _, _ => () }
     assert r2.to_str()? == "Hmm"
     assert c2.to_str()? == "Answer"
 }
@@ -628,13 +626,12 @@ test "Mistral 5 Nano v15 template, by_id parser, JSON-string safety, embedded-ca
 
     let mp = DialectOutputParser.new(
         DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true },
-        tools,
     )
     let mr = std.bytes.Bytes.with_capacity(64u64)
     let calls: Vec<str> = []
     let raw = sb.view_of()
     for i in 0u64..raw.len() {
-        mp.feed(raw[i..(i + 1u64)]) { ch, sl =>
+        mp.feed(raw[i..(i + 1u64)], tools) { ch, sl =>
             match ch {
                 .Reasoning => mr.push_bytes(sl)
                 .ToolCallJson => calls.push(std.text.from_utf8_lossy(sl))
@@ -642,7 +639,7 @@ test "Mistral 5 Nano v15 template, by_id parser, JSON-string safety, embedded-ca
             }
         }
     }
-    mp.finish(false) { ch, sl =>
+    mp.finish(false, tools) { ch, sl =>
         if ch is .ToolCallJson { calls.push(std.text.from_utf8_lossy(sl)) }
     }
     assert mr.to_str()? == "Plan."
@@ -660,26 +657,26 @@ test "Mistral 5 Nano v15 template, by_id parser, JSON-string safety, embedded-ca
     bad_b.push_str("b")
     bad_b.push_bytes(basalt_blood.engine.CTRL_MARK_MIST_ARGS)
     bad_b.push_str("y\"}")
-    let mp2 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true }, tools)
+    let mp2 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true })
     let bad_calls: u64 = 0u64
     let bad_txt = std.bytes.Bytes.with_capacity(128u64)
-    mp2.feed(bad_b.view_of()) { ch, sl =>
+    mp2.feed(bad_b.view_of(), tools) { ch, sl =>
         if ch is .ToolCallJson { bad_calls += 1u64 } else if ch is .Content { bad_txt.push_bytes(sl) }
     }
-    mp2.finish(false) { ch, sl =>
+    mp2.finish(false, tools) { ch, sl =>
         if ch is .ToolCallJson { bad_calls += 1u64 } else if ch is .Content { bad_txt.push_bytes(sl) }
     }
     assert bad_calls == 0u64
     assert bad_txt.len() > 0u64
 
     // Capped finish drops truncated call
-    let mp3 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: false }, tools)
+    let mp3 = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: false })
     let c3 = 0u64
     let t3 = std.bytes.Bytes.with_capacity(64u64)
-    mp3.feed("[TOOL_CALLS]run[ARGS]{\"cmd\":\"cut") { ch, sl =>
+    mp3.feed("[TOOL_CALLS]run[ARGS]{\"cmd\":\"cut", tools) { ch, sl =>
         if ch is .ToolCallJson { c3 += 1u64 } else if ch is .Content { t3.push_bytes(sl) }
     }
-    mp3.finish(true) { ch, sl =>
+    mp3.finish(true, tools) { ch, sl =>
         if ch is .ToolCallJson { c3 += 1u64 } else if ch is .Content { t3.push_bytes(sl) }
     }
     assert c3 == 0u64
@@ -701,14 +698,13 @@ test "Gemma4, DeepSeek41, Glm5Next, Hy4Flash, Inkling2, and Ernie55 streaming pa
     for (fmt, start_r, sfx, sample) in cases {
         let p = DialectOutputParser.new(
             DialectParserOpts { format: fmt, start_in_reasoning: start_r, parse_tools: true, hytk_suffix: sfx.clone() },
-            tools,
         )
         let r = std.bytes.Bytes.with_capacity(32u64)
         let c = std.bytes.Bytes.with_capacity(32u64)
         let calls: Vec<str> = []
         let sb: [u8] = sample
         for i in 0u64..sb.len() {
-            p.feed(sb[i..(i + 1u64)]) { ch, sl =>
+            p.feed(sb[i..(i + 1u64)], tools) { ch, sl =>
                 match ch {
                     .Reasoning => r.push_bytes(sl)
                     .Content => c.push_bytes(sl)
@@ -716,7 +712,7 @@ test "Gemma4, DeepSeek41, Glm5Next, Hy4Flash, Inkling2, and Ernie55 streaming pa
                 }
             }
         }
-        p.finish(false) { ch, sl =>
+        p.finish(false, tools) { ch, sl =>
             match ch {
                 .Reasoning => r.push_bytes(sl)
                 .Content => c.push_bytes(sl)
@@ -732,4 +728,43 @@ test "Gemma4, DeepSeek41, Glm5Next, Hy4Flash, Inkling2, and Ernie55 streaming pa
         assert ac.field("path")?.as_str()? == "a.txt"
         assert ac.field("n")?.as_i64()? == 7i64
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_steady_parsers(
+    mut p_q4: StreamOutputParser,
+    mut p_glim: DialectOutputParser,
+    mut p_mist: DialectOutputParser,
+    mut sm_idle: StopMatcher,
+    mut sm_active: StopMatcher,
+    tools: [ToolDef],
+) -> u64 {
+    let total: u64 = 0u64
+    for _ in 0u64..16u64 {
+        p_q4.feed(b"Hello world, zero-alloc streaming token delta.") { _, sl => total += sl.len() }
+        p_glim.feed(b"Hello world, zero-alloc streaming token delta.", tools) { _, sl => total += sl.len() }
+        p_mist.feed(b"Hello world, zero-alloc streaming token delta.", tools) { _, sl => total += sl.len() }
+        let _ = sm_idle.push(b"Hello world, zero-alloc streaming token delta.") { sl => total += sl.len() }
+        let _ = sm_active.push(b"Hello world, zero-alloc streaming token delta.") { sl => total += sl.len() }
+    }
+    total
+}
+
+test "Steady-state Qwen4, MuseGlimmer, Mistral5 parsers and StopMatcher allocate zero heap memory" {
+    let tools: Vec<ToolDef> = []
+    let p_q4 = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: true })
+    let p_glim = DialectOutputParser.new(DialectParserOpts { format: .MuseGlimmer, parse_tools: true, by_id: true })
+    let init_g = std.bytes.Bytes.with_capacity(32u64)
+    init_g.push_str(" to=user")
+    init_g.push_bytes(basalt_blood.engine.CTRL_MARK_GLIM_MESSAGE)
+    p_glim.feed(init_g.view_of(), tools) { _, _ => () }
+
+    let p_mist = DialectOutputParser.new(DialectParserOpts { format: .Mistral5, parse_tools: true, by_id: true })
+    p_mist.feed(b"Start", tools) { _, _ => () }
+
+    let sm_idle = StopMatcher.new([])
+    let sm_active = StopMatcher.new(["<|end|>", "\nUser:", "STOP_HERE", "###"])
+
+    let got = run_zero_alloc_steady_parsers(mut p_q4, mut p_glim, mut p_mist, mut sm_idle, mut sm_active, tools)
+    assert got == 16u64 * 5u64 * 46u64
 }

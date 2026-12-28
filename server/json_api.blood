@@ -996,6 +996,69 @@ pub fn parse_anthropic_messages_ex(
 // Zero-Allocation Steady-State SSE & JSON Writers (direct into `Bytes`)
 // ---------------------------------------------------------------------------
 
+/// Pre-formats the invariant OpenAI chat completion chunk prefix (`data: {"id":...,"delta":{`)
+/// once per streaming request so every token delta avoids re-escaping `id`/`model` and re-formatting `created`.
+pub fn build_openai_chunk_prefix(id: [u8], created: u64, model: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(96u64 + id.len() + model.len())
+    b.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut b, id)
+    b.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    b.push_u64(created)
+    b.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut b, model)
+    b.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{")
+    b
+}
+
+/// Writes one OpenAI `chat.completion.chunk` SSE frame using a pre-formatted stream prefix.
+pub fn write_openai_chat_sse_delta_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    include_role: bool,
+    content: [u8],
+    reasoning: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(prefix)
+    if !include_role && finish_reason.len() == 0u64 {
+        if reasoning.len() == 0u64 && content.len() > 0u64 {
+            out.push_bytes(b"\"content\":")
+            push_escaped_str_bytes(mut out, content)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+        if content.len() == 0u64 && reasoning.len() > 0u64 {
+            out.push_bytes(b"\"reasoning_content\":")
+            push_escaped_str_bytes(mut out, reasoning)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+    }
+    let wrote: bool = false
+    if include_role {
+        out.push_bytes(b"\"role\":\"assistant\",\"content\":\"\"")
+        wrote = true
+    }
+    if reasoning.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"reasoning_content\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        wrote = true
+    }
+    if content.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"content\":")
+        push_escaped_str_bytes(mut out, content)
+    }
+    out.push_bytes(b"},\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
 /// Writes one OpenAI `chat.completion.chunk` SSE frame directly into `out` (zero heap allocs when pre-sized).
 pub fn write_openai_chat_sse_delta(
     mut out: std.bytes.Bytes,
@@ -1013,6 +1076,20 @@ pub fn write_openai_chat_sse_delta(
     out.push_u64(created)
     out.push_bytes(b",\"model\":")
     push_escaped_str_bytes(mut out, model)
+    if !include_role && finish_reason.len() == 0u64 {
+        if reasoning.len() == 0u64 && content.len() > 0u64 {
+            out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+            push_escaped_str_bytes(mut out, content)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+        if content.len() == 0u64 && reasoning.len() > 0u64 {
+            out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
+            push_escaped_str_bytes(mut out, reasoning)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+    }
     out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{")
     let wrote: bool = false
     if include_role {
@@ -1037,6 +1114,40 @@ pub fn write_openai_chat_sse_delta(
         out.push_bytes(b"null")
     }
     out.push_bytes(b"}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_tool_call_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    call_idx: u64,
+    call_id: [u8],
+    name: [u8],
+    args_json: [u8],
+) {
+    out.push_bytes(prefix)
+    out.push_bytes(b"\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"id\":")
+    push_escaped_str_bytes(mut out, call_id)
+    out.push_bytes(b",\"type\":\"function\",\"function\":{\"name\":")
+    push_escaped_str_bytes(mut out, name)
+    out.push_bytes(b",\"arguments\":")
+    push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_tool_call_args_delta_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    call_idx: u64,
+    args_chunk: [u8],
+) {
+    out.push_bytes(prefix)
+    out.push_bytes(b"\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"function\":{\"arguments\":")
+    push_escaped_str_bytes(mut out, args_chunk)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
 }
 
 pub fn write_openai_chat_sse_tool_call(
@@ -1247,11 +1358,19 @@ pub fn write_anthropic_sse_delta(
 ) {
     out.push_bytes(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
     out.push_u64(idx)
-    out.push_bytes(b",\"delta\":{\"type\":")
-    push_escaped_str_bytes(mut out, delta_type)
-    out.push_byte(',')
-    push_escaped_str_bytes(mut out, field_name)
-    out.push_byte(':')
+    if delta_type.eq(b"text_delta") && field_name.eq(b"text") {
+        out.push_bytes(b",\"delta\":{\"type\":\"text_delta\",\"text\":")
+    } else if delta_type.eq(b"thinking_delta") && field_name.eq(b"thinking") {
+        out.push_bytes(b",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+    } else if delta_type.eq(b"input_json_delta") && field_name.eq(b"partial_json") {
+        out.push_bytes(b",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+    } else {
+        out.push_bytes(b",\"delta\":{\"type\":")
+        push_escaped_str_bytes(mut out, delta_type)
+        out.push_byte(',')
+        push_escaped_str_bytes(mut out, field_name)
+        out.push_byte(':')
+    }
     push_escaped_str_bytes(mut out, payload)
     out.push_bytes(b"}}\n\n")
 }

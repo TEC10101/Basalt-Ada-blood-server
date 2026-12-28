@@ -297,7 +297,7 @@ priv fn mist_emit_text(mut p: Mistral5StreamParser, kind: ChannelKind, sl: [u8],
         p.lead = false
     }
     let slice = sl[start..sl.len()]
-    if !p.by_id {
+    if !p.by_id || slice.find_byte(0u64, slice.len(), 0xF3u8) >= slice.len() {
         emit(kind, slice)
         return
     }
@@ -397,7 +397,7 @@ priv fn mist_step(mut p: Mistral5StreamParser, emit: (ChannelKind, [u8]) -> ()) 
                 p.state = .Content
                 return true
             }
-            let hold = mist_hold_max(buf, call_tag, args_tag)
+            let hold = partial_suffix_len(buf, b"[/THINK]")
             if buf.len() > hold {
                 let safe = buf.len() - hold
                 mist_emit_text(mut p, .Reasoning, buf[0u64..safe], emit)
@@ -428,7 +428,7 @@ priv fn mist_step(mut p: Mistral5StreamParser, emit: (ChannelKind, [u8]) -> ()) 
                 p.esc = false
                 return true
             }
-            let hold = mist_hold_max(buf, call_tag, args_tag)
+            let hold = max_u64(partial_suffix_len(buf, b"[THINK]"), partial_suffix_len(buf, call_tag))
             if buf.len() > hold {
                 let safe = buf.len() - hold
                 mist_emit_text(mut p, .Content, buf[0u64..safe], emit)
@@ -482,7 +482,24 @@ priv fn mist_step(mut p: Mistral5StreamParser, emit: (ChannelKind, [u8]) -> ()) 
 }
 
 pub fn Mistral5StreamParser.feed(mut p: Mistral5StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 {
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        let fast_ch: Option<ChannelKind> = match p.state {
+            .Reasoning => .Some(.Reasoning)
+            .Content => if !p.lead { .Some(.Content) } else { .None }
+            .Call => .None
+        }
+        if fast_ch is .Some(ch) {
+            if delta.find_byte(0u64, n, '[') >= n
+                && (!p.by_id || delta.find_byte(0u64, n, 0xF3u8) >= n)
+            {
+                emit(ch, delta)
+                return
+            }
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
         p.buf.push_bytes(delta)
     }
     while mist_step(mut p, emit) {}

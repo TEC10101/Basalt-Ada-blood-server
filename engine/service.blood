@@ -486,138 +486,143 @@ priv fn sim_state_mutex(model_id: str, arch: str, chat_format: str) -> std.sync.
     })
 }
 
+priv fn sim_info_from_state(state: std.sync.Mutex<SimState>) -> ModelInfo {
+    let (mid, a, cf) = state.with { s => (s.model_id.clone(), s.arch.clone(), s.chat_format.clone()) }
+    ModelInfo {
+        model_id: mid,
+        arch: a.clone(),
+        chat_format: cf,
+        backend_name: "basalt-blood-sim",
+        n_layers: 40u64,
+        n_embd: 2048u64,
+        n_vocab: 151_936u64,
+        context_length: 32_768u64,
+        loaded: true,
+        vram_used_mib: 0u64,
+        vram_total_mib: 16_376u64,
+        ram_used_mib: 4u64,
+        quant: "SIM",
+        kv_format: "int8",
+        n_expert: 0u64,
+        n_expert_used: 0u64,
+        expert_slots: 0u64,
+        expert_total: 0u64,
+        vram_used_bytes: 0u64,
+        vram_total_bytes: 16_376u64 * 1024u64 * 1024u64,
+        kv_mapped_bytes: 0u64,
+        expert_vram_bytes: 0u64,
+        ram_total_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+        ram_available_bytes: 48u64 * 1024u64 * 1024u64 * 1024u64,
+        hytk_suffix: if a == "hy4flash" || a == "hy_v4_flash" { ":opensource" } else { "" },
+    }
+}
+
+priv fn sim_start_from_state(state: std.sync.Mutex<SimState>, req: GenRequest) -> u64 {
+    let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
+    let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
+    let cur_arch = state.with { s => s.arch.clone() }
+    let toks = sim_tokens_for_arch(cur_arch, req)
+    let now = std.perf.now_ns()
+    state.with { mut s =>
+        let id = s.next_id
+        s.next_id += 1u64
+        s.flights.push(SimFlight {
+            id,
+            tokens: toks,
+            cursor: 0u64,
+            max_tokens: max_t,
+            prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
+            cancelled: false,
+            started_ns: now,
+        })
+        id
+    }
+}
+
+priv fn sim_next_step_from_state(state: std.sync.Mutex<SimState>, handle: u64) -> StepEvent {
+    state.with { mut s =>
+        for i in 0u64..s.flights.len() {
+            if s.flights[i].id == handle {
+                if s.flights[i].cancelled {
+                    let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                    return .Done {
+                        finish_reason: "stop",
+                        prompt_tokens: s.flights[i].prompt_tokens,
+                        completion_tokens: s.flights[i].cursor.to_u32(),
+                        prompt_ms: 0.1,
+                        decode_ms: dt_ms,
+                    }
+                }
+                let cur = s.flights[i].cursor
+                if cur >= s.flights[i].max_tokens.to_u64() {
+                    let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                    return .Done {
+                        finish_reason: "length",
+                        prompt_tokens: s.flights[i].prompt_tokens,
+                        completion_tokens: cur.to_u32(),
+                        prompt_ms: 0.1,
+                        decode_ms: dt_ms,
+                    }
+                }
+                if cur >= s.flights[i].tokens.len() {
+                    let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                    return .Done {
+                        finish_reason: "stop",
+                        prompt_tokens: s.flights[i].prompt_tokens,
+                        completion_tokens: cur.to_u32(),
+                        prompt_ms: 0.1,
+                        decode_ms: dt_ms,
+                    }
+                }
+                let tok_text = s.flights[i].tokens[cur].clone()
+                s.flights[i].cursor = cur + 1u64
+                return .Token { token_id: (1000u64 + cur).to_i32(), text: tok_text }
+            }
+        }
+        .Failed { message: "unknown flight handle" }
+    }
+}
+
+priv fn sim_cancel_from_state(state: std.sync.Mutex<SimState>, handle: u64) {
+    state.with { mut s =>
+        for i in 0u64..s.flights.len() {
+            if s.flights[i].id == handle {
+                s.flights[i].cancelled = true
+                break
+            }
+        }
+    }
+}
+
+priv fn sim_release_from_state(state: std.sync.Mutex<SimState>, handle: u64) {
+    state.with { mut s =>
+        let idx_opt: Option<u64> = .None
+        for i in 0u64..s.flights.len() {
+            if s.flights[i].id == handle {
+                idx_opt = .Some(i)
+                break
+            }
+        }
+        if idx_opt is .Some(idx) {
+            let last = s.flights.len() - 1u64
+            if idx != last {
+                let tail = s.flights.pop() catch { std.NotFound {} => return }
+                let _ = std.mem.replace(mut s.flights[idx], move tail)
+            } else {
+                s.flights.truncate(last)
+            }
+        }
+    }
+}
+
 pub layer Engine.SimWithDialect(model_id: str, arch: str, chat_format: str): Engine {
     let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id, arch, chat_format)
 
-    fn info() -> ModelInfo {
-        let (mid, a, cf) = state.with { s => (s.model_id.clone(), s.arch.clone(), s.chat_format.clone()) }
-        ModelInfo {
-            model_id: mid,
-            arch: a.clone(),
-            chat_format: cf,
-            backend_name: "basalt-blood-sim",
-            n_layers: 40u64,
-            n_embd: 2048u64,
-            n_vocab: 151_936u64,
-            context_length: 32_768u64,
-            loaded: true,
-            vram_used_mib: 0u64,
-            vram_total_mib: 16_376u64,
-            ram_used_mib: 4u64,
-            quant: "SIM",
-            kv_format: "int8",
-            n_expert: 0u64,
-            n_expert_used: 0u64,
-            expert_slots: 0u64,
-            expert_total: 0u64,
-            vram_used_bytes: 0u64,
-            vram_total_bytes: 16_376u64 * 1024u64 * 1024u64,
-            kv_mapped_bytes: 0u64,
-            expert_vram_bytes: 0u64,
-            ram_total_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
-            ram_available_bytes: 48u64 * 1024u64 * 1024u64 * 1024u64,
-            hytk_suffix: if a == "hy4flash" || a == "hy_v4_flash" { ":opensource" } else { "" },
-        }
-    }
-
-    fn start(req: GenRequest) -> u64 fails { EngineError } {
-        let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
-        let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
-        let cur_arch = state.with { s => s.arch.clone() }
-        let toks = sim_tokens_for_arch(cur_arch, req)
-        let now = std.perf.now_ns()
-        state.with { mut s =>
-            let id = s.next_id
-            s.next_id += 1u64
-            s.flights.push(SimFlight {
-                id,
-                tokens: toks,
-                cursor: 0u64,
-                max_tokens: max_t,
-                prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
-                cancelled: false,
-                started_ns: now,
-            })
-            id
-        }
-    }
-
-    fn next_step(handle: u64) -> StepEvent {
-        state.with { mut s =>
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    if s.flights[i].cancelled {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "stop",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: s.flights[i].cursor.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    let cur = s.flights[i].cursor
-                    if cur >= s.flights[i].max_tokens.to_u64() {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "length",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: cur.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    if cur >= s.flights[i].tokens.len() {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "stop",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: cur.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    let tok_text = s.flights[i].tokens[cur].clone()
-                    s.flights[i].cursor = cur + 1u64
-                    return .Token { token_id: (1000u64 + cur).to_i32(), text: tok_text }
-                }
-            }
-            .Failed { message: "unknown flight handle" }
-        }
-    }
-
-    fn cancel(handle: u64) {
-        state.with { mut s =>
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    s.flights[i].cancelled = true
-                    break
-                }
-            }
-        }
-    }
-
-    fn release(handle: u64) {
-        state.with { mut s =>
-            let idx_opt: Option<u64> = .None
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    idx_opt = .Some(i)
-                    break
-                }
-            }
-            if idx_opt is .Some(idx) {
-                let last = s.flights.len() - 1u64
-                if idx != last {
-                    let tail = s.flights.pop() catch { std.NotFound {} => return }
-                    let _ = std.mem.replace(mut s.flights[idx], move tail)
-                } else {
-                    s.flights.truncate(last)
-                }
-            }
-        }
-    }
-
+    fn info() -> ModelInfo { sim_info_from_state(state) }
+    fn start(req: GenRequest) -> u64 fails { EngineError } { sim_start_from_state(state, req) }
+    fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
+    fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
+    fn release(handle: u64) { sim_release_from_state(state, handle) }
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }
         TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }
@@ -627,133 +632,11 @@ pub layer Engine.SimWithDialect(model_id: str, arch: str, chat_format: str): Eng
 pub layer Engine.Sim(model_id: str): Engine {
     let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id, "qwen4exp", "qwen4")
 
-    fn info() -> ModelInfo {
-        let mid = state.with { s => s.model_id.clone() }
-        ModelInfo {
-            model_id: mid,
-            arch: "qwen4exp",
-            chat_format: "qwen4",
-            backend_name: "basalt-blood-sim",
-            n_layers: 40u64,
-            n_embd: 2048u64,
-            n_vocab: 151_936u64,
-            context_length: 32_768u64,
-            loaded: true,
-            vram_used_mib: 0u64,
-            vram_total_mib: 16_376u64,
-            ram_used_mib: 4u64,
-            quant: "SIM",
-            kv_format: "int8",
-            n_expert: 0u64,
-            n_expert_used: 0u64,
-            expert_slots: 0u64,
-            expert_total: 0u64,
-            vram_used_bytes: 0u64,
-            vram_total_bytes: 16_376u64 * 1024u64 * 1024u64,
-            kv_mapped_bytes: 0u64,
-            expert_vram_bytes: 0u64,
-            ram_total_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
-            ram_available_bytes: 48u64 * 1024u64 * 1024u64 * 1024u64,
-        }
-    }
-
-    fn start(req: GenRequest) -> u64 fails { EngineError } {
-        let max_t: u32 = if req.sampling.max_tokens == 0u32 { 512u32 } else { req.sampling.max_tokens }
-        let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
-        let toks = default_sim_tokens(req)
-        let now = std.perf.now_ns()
-        state.with { mut s =>
-            let id = s.next_id
-            s.next_id += 1u64
-            s.flights.push(SimFlight {
-                id,
-                tokens: toks,
-                cursor: 0u64,
-                max_tokens: max_t,
-                prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
-                cancelled: false,
-                started_ns: now,
-            })
-            id
-        }
-    }
-
-    fn next_step(handle: u64) -> StepEvent {
-        state.with { mut s =>
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    if s.flights[i].cancelled {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "stop",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: s.flights[i].cursor.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    let cur = s.flights[i].cursor
-                    if cur >= s.flights[i].max_tokens.to_u64() {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "length",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: cur.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    if cur >= s.flights[i].tokens.len() {
-                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
-                        return .Done {
-                            finish_reason: "stop",
-                            prompt_tokens: s.flights[i].prompt_tokens,
-                            completion_tokens: cur.to_u32(),
-                            prompt_ms: 0.1,
-                            decode_ms: dt_ms,
-                        }
-                    }
-                    let tok_text = s.flights[i].tokens[cur].clone()
-                    s.flights[i].cursor = cur + 1u64
-                    return .Token { token_id: (1000u64 + cur).to_i32(), text: tok_text }
-                }
-            }
-            .Failed { message: "unknown flight handle" }
-        }
-    }
-
-    fn cancel(handle: u64) {
-        state.with { mut s =>
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    s.flights[i].cancelled = true
-                    break
-                }
-            }
-        }
-    }
-
-    fn release(handle: u64) {
-        state.with { mut s =>
-            let idx_opt: Option<u64> = .None
-            for i in 0u64..s.flights.len() {
-                if s.flights[i].id == handle {
-                    idx_opt = .Some(i)
-                    break
-                }
-            }
-            if idx_opt is .Some(idx) {
-                let last = s.flights.len() - 1u64
-                if idx != last {
-                    let tail = s.flights.pop() catch { std.NotFound {} => return }
-                    let _ = std.mem.replace(mut s.flights[idx], move tail)
-                } else {
-                    s.flights.truncate(last)
-                }
-            }
-        }
-    }
-
+    fn info() -> ModelInfo { sim_info_from_state(state) }
+    fn start(req: GenRequest) -> u64 fails { EngineError } { sim_start_from_state(state, req) }
+    fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
+    fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
+    fn release(handle: u64) { sim_release_from_state(state, handle) }
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }
         TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }

@@ -395,31 +395,21 @@ pub fn push_json_cursor_py(mut out: std.bytes.Bytes, c: std.json.Cursor, style: 
         .Object => {
             out.push_byte('{')
             if style.sort_keys {
-                let pairs: Vec<(str, str)> = []
+                let keys: Vec<str> = []
+                let vals: Vec<std.json.Cursor> = []
                 let cur = c
                 loop {
                     let .Some(f) = cur.next_field()? else { break }
-                    let k = f.key_str()?
-                    let vb = std.bytes.Bytes.with_capacity(32u64)
-                    push_json_cursor_py(mut vb, f.value, style)?
-                    pairs.push((k, vb.to_str() ?? "null"))
+                    keys.push(f.key_str()?)
+                    vals.push(f.value)
                 }
-                // Insertion sort by key (case-sensitive UTF-8 code-point order matches Python dictsort)
-                for i in 1u64..pairs.len() {
-                    let kp = pairs[i].0.clone()
-                    let vp = pairs[i].1.clone()
-                    let j: u64 = i
-                    while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
-                        pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
-                        j -= 1u64
-                    }
-                    pairs[j] = (kp, vp)
-                }
-                for i in 0u64..pairs.len() {
+                let order = sort_key_order(keys)
+                for i in 0u64..order.len() {
+                    let idx = order[i]
                     if i > 0u64 { out.push_str(if style.spaced { ", " } else { "," }) }
-                    std.json.push_str(mut out, pairs[i].0)
+                    std.json.push_str(mut out, keys[idx])
                     out.push_str(if style.spaced { ": " } else { ":" })
-                    out.push_str(pairs[i].1)
+                    push_json_cursor_py(mut out, vals[idx], style)?
                 }
             } else {
                 let cur = c
@@ -436,6 +426,23 @@ pub fn push_json_cursor_py(mut out: std.bytes.Bytes, c: std.json.Cursor, style: 
             out.push_byte('}')
         }
     }
+}
+
+/// Returns indices `[0..keys.len())` sorted lexicographically by UTF-8 byte order (zero string clones).
+pub fn sort_key_order(keys: [str]) -> Vec<u64> {
+    let n = keys.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let j: u64 = i
+        while j > 0u64 && str_gt(keys[order[j - 1u64]], keys[key_idx]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+    }
+    order
 }
 
 pub fn str_gt(a: str, b: str) -> bool {

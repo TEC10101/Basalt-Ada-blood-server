@@ -71,7 +71,7 @@ priv struct StreamEmitState {
     model: str
     created: u64
     include_usage: bool
-    tools: Vec<basalt_blood.chat.ToolDef>
+    openai_chunk_prefix: std.bytes.Bytes
     tool_index: u64
     anth_block_idx: u64
     anth_open_kind: AnthBlockKind
@@ -92,6 +92,7 @@ priv struct ActiveFlight {
     got_first_token: bool
     prompt_tokens_est: u32
     emit: StreamEmitState
+    tools: Vec<basalt_blood.chat.ToolDef>
     parser: basalt_blood.chat.DialectOutputParser
     stop_matcher: basalt_blood.chat.StopMatcher
     want_logprobs: bool
@@ -140,10 +141,18 @@ priv fn close_metrics(move m: ServerMetrics) {
     metrics.Histogram.close(move m.ttft_seconds)
 }
 
+priv struct CachedModelMeta {
+    model_id: str
+    chat_format: basalt_blood.chat.ChatFormat
+    uses_control_marks: bool
+    hytk_suffix: str
+}
+
 priv struct ServerState {
     web_dir: str
     next_flight_id: u64
-    flights: std.SecureMap<u64, ActiveFlight>
+    cached_meta: Option<CachedModelMeta>
+    flights: std.SecureMap<u64, std.Box<ActiveFlight>>
     req_to_flight: std.SecureMap<u64, u64>
     m: ServerMetrics
     ui: UiTelemetryState
@@ -164,12 +173,13 @@ priv fn unix_now_sec() -> u64 needs { std.sys.Clock } {
 }
 
 pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
-    let flights = std.SecureMap.new<u64, ActiveFlight>()?
+    let flights = std.SecureMap.new<u64, std.Box<ActiveFlight>>()?
     let req_map = std.SecureMap.new<u64, u64>()?
     let now_sec = unix_now_sec()
     let st = ServerState {
         web_dir: web_dir.clone(),
         next_flight_id: 1u64,
+        cached_meta: .None,
         flights,
         req_to_flight: req_map,
         m: init_metrics(),
@@ -383,34 +393,28 @@ priv fn grammar_format_label(g: basalt_blood.engine.GrammarSpec) -> str {
     }
 }
 
-priv fn extract_monitor_tools(body: [u8]) -> Vec<MonitorToolInfo> {
-    try {
-        let out: Vec<MonitorToolInfo> = []
-        let root = std.json.Cursor.new(body)
-        if !(root.kind()? is .Object) { return out }
-        let .Some(tc) = root.opt_field("tools")? else { return out }
-        if !(tc.kind()? is .Array) { return out }
-        let cur = tc
-        let count: u64 = 0u64
-        loop {
-            if count >= 64u64 { break }
-            let .Some(item) = cur.next_elem()? else { break }
-            if !(item.kind()? is .Object) { continue }
-            let fn_cur = match item.opt_field("function")? {
-                .Some(f) => f
-                .None => item
-            }
-            if !(fn_cur.kind()? is .Object) { continue }
-            if fn_cur.opt_str("name")? is .Some(name) {
-                let desc = fn_cur.str_or("description", "")?
-                out.push(MonitorToolInfo { name, description: desc })
-                count += 1u64
-            }
-        }
-        out
-    } catch {
-        std.json.Bad { .. } => []
+priv fn monitor_tools_from_defs(tools: [basalt_blood.chat.ToolDef]) -> Vec<MonitorToolInfo> {
+    let n = if tools.len() < 64u64 { tools.len() } else { 64u64 }
+    let out: Vec<MonitorToolInfo> = Vec.with_capacity<MonitorToolInfo>(n)
+    for i in 0u64..n {
+        out.push(MonitorToolInfo {
+            name: tools[i].name.clone(),
+            description: tools[i].description.clone(),
+        })
     }
+    out
+}
+
+/// Converts at most `max_bytes + 1` leading bytes (respecting UTF-8 boundaries) to `str`
+/// so monitor truncation never allocates/scans multi-megabyte request/response bodies.
+priv fn lossy_prefix_for_monitor(raw: [u8], max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return std.text.from_utf8_lossy(raw)
+    }
+    // Keep 1 extra UTF-8 character past `max_bytes` so `truncate_utf8_capped` still sets `truncated = true`.
+    let cut = next_utf8_bytes_chunk_end(raw, 0u64, max_bytes)
+    let extra = if cut < raw.len() { next_utf8_bytes_chunk_end(raw, cut, 4u64) } else { cut }
+    std.text.from_utf8_lossy(raw[0u64..extra])
 }
 
 priv fn map_anthropic_stop(finish_reason: str, used_tool: bool, stop_hit: bool) -> str {
@@ -467,14 +471,15 @@ priv fn write_openai_text_chunked(
     is_reasoning: bool,
     data: [u8],
 ) {
+    let prefix = fl.openai_chunk_prefix.view_of()
     let pos: u64 = 0u64
     while pos < data.len() {
         let next_end = next_utf8_bytes_chunk_end(data, pos, TOOL_ARG_CHUNK_BYTES)
         let piece = data[pos..next_end]
         if is_reasoning {
-            write_openai_chat_sse_delta(mut dst, fl.req_id_str, fl.created, fl.model, false, b"", piece, b"")
+            write_openai_chat_sse_delta_prefixed(mut dst, prefix, false, b"", piece, b"")
         } else {
-            write_openai_chat_sse_delta(mut dst, fl.req_id_str, fl.created, fl.model, false, piece, b"", b"")
+            write_openai_chat_sse_delta_prefixed(mut dst, prefix, false, piece, b"", b"")
         }
         pos = next_end
     }
@@ -502,13 +507,12 @@ priv fn write_openai_tool_call_chunked(
     name: str,
     args_json: str,
 ) {
+    let prefix = fl.openai_chunk_prefix.view_of()
     let args_bytes: [u8] = args_json
     if args_bytes.len() <= TOOL_ARG_CHUNK_BYTES {
-        write_openai_chat_sse_tool_call(
+        write_openai_chat_sse_tool_call_prefixed(
             mut dst,
-            fl.req_id_str,
-            fl.created,
-            fl.model,
+            prefix,
             fl.tool_index,
             cid,
             name,
@@ -517,11 +521,9 @@ priv fn write_openai_tool_call_chunked(
         return
     }
     let first_end = next_utf8_chunk_end(args_json, 0u64, TOOL_ARG_CHUNK_BYTES)
-    write_openai_chat_sse_tool_call(
+    write_openai_chat_sse_tool_call_prefixed(
         mut dst,
-        fl.req_id_str,
-        fl.created,
-        fl.model,
+        prefix,
         fl.tool_index,
         cid,
         name,
@@ -530,11 +532,9 @@ priv fn write_openai_tool_call_chunked(
     let pos: u64 = first_end
     while pos < args_bytes.len() {
         let next_end = next_utf8_chunk_end(args_json, pos, TOOL_ARG_CHUNK_BYTES)
-        write_openai_chat_sse_tool_call_args_delta(
+        write_openai_chat_sse_tool_call_args_delta_prefixed(
             mut dst,
-            fl.req_id_str,
-            fl.created,
-            fl.model,
+            prefix,
             fl.tool_index,
             args_bytes[pos..next_end],
         )
@@ -615,6 +615,7 @@ priv fn drain_pending_sse(mut pending: std.bytes.Bytes, mut pos: u64, mut out: s
 /// `pending_sse` in UTF-8-safe `<= 8 KiB` chunks so `Exchange.pull` never overflows `pkg/http`'s queue.
 priv fn emit_parsed_channel_to_sse(
     mut fl: StreamEmitState,
+    tools: [basalt_blood.chat.ToolDef],
     ch: basalt_blood.chat.ChannelKind,
     sl: [u8],
     mut out: std.bytes.Bytes,
@@ -634,7 +635,7 @@ priv fn emit_parsed_channel_to_sse(
                     if has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES {
                         write_openai_text_chunked(mut pending_sse, fl, true, sl)
                     } else {
-                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, b"", sl, b"")
+                        write_openai_chat_sse_delta_prefixed(mut out, fl.openai_chunk_prefix.view_of(), false, b"", sl, b"")
                     }
                 }
                 .Content => {
@@ -642,11 +643,11 @@ priv fn emit_parsed_channel_to_sse(
                     if has_queued || sl.len() > TOOL_ARG_CHUNK_BYTES {
                         write_openai_text_chunked(mut pending_sse, fl, false, sl)
                     } else {
-                        write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, sl, b"", b"")
+                        write_openai_chat_sse_delta_prefixed(mut out, fl.openai_chunk_prefix.view_of(), false, sl, b"", b"")
                     }
                 }
                 .ToolCallJson => {
-                    if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
+                    if basalt_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
                         let cid = "call_${fl.flight_id}_${fl.tool_index}"
                         if mon_tools.len() < 32u64 {
                             let (mon_args, _) = truncate_utf8_capped(tc.arguments_json, 32_768u64)
@@ -668,7 +669,7 @@ priv fn emit_parsed_channel_to_sse(
                         if has_queued || clean.len() > TOOL_ARG_CHUNK_BYTES {
                             write_openai_text_chunked(mut pending_sse, fl, false, clean)
                         } else {
-                            write_openai_chat_sse_delta(mut out, fl.req_id_str, fl.created, fl.model, false, clean, b"", b"")
+                            write_openai_chat_sse_delta_prefixed(mut out, fl.openai_chunk_prefix.view_of(), false, clean, b"", b"")
                         }
                     }
                 }
@@ -735,7 +736,7 @@ priv fn emit_parsed_channel_to_sse(
                     }
                 }
                 .ToolCallJson => {
-                    if basalt_blood.chat.parse_tool_call(sl, fl.tools) is .Some(tc) {
+                    if basalt_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
                         let stage_queued = has_queued || tc.arguments_json.len() > TOOL_ARG_CHUNK_BYTES
                         if !(fl.anth_open_kind is .None) {
                             if stage_queued {
@@ -848,7 +849,6 @@ priv fn run_non_streaming(
             json_answer: parsed.json_answer,
             hytk_suffix: parsed.hytk_suffix.clone(),
         },
-        parsed.tools,
     )
     if !parsed.forced_opening.is_empty() {
         parser.seed_forced_opening(parsed.forced_opening)
@@ -897,7 +897,7 @@ priv fn run_non_streaming(
                     }
                 } else {
                     let hit_any = false
-                    parser.feed(text) { ch, sl =>
+                    parser.feed(text, parsed.tools) { ch, sl =>
                         match ch {
                             .Reasoning => reasoning_buf.push_bytes(sl)
                             .Content => {
@@ -973,7 +973,7 @@ priv fn run_non_streaming(
     }
     if !(parsed.kind is .OpenAiCompletion) {
         if !(stop_matcher.hit is .Some(_)) {
-            parser.finish(finish_reason == "length") { ch, sl =>
+            parser.finish(finish_reason == "length", parsed.tools) { ch, sl =>
                 match ch {
                     .Reasoning => reasoning_buf.push_bytes(sl)
                     .Content => {
@@ -1155,7 +1155,7 @@ priv fn run_non_streaming(
             out.push_str("}}")
         }
     }
-    let resp_str = std.text.from_utf8_lossy(out.view_of())
+    let resp_str = lossy_prefix_for_monitor(out.view_of(), MONITOR_TEXT_CAP)
     let resp = http.Response.bytes(200u16, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json; charset=utf-8")
     NonStreamOutcome {
         resp,
@@ -1177,8 +1177,8 @@ priv fn run_non_streaming(
         drafts_offered: dr_offered,
         drafts_accepted: dr_accepted,
         draft_windows: dr_windows,
-        output_text: std.text.from_utf8_lossy(content_buf.view_of()),
-        reasoning_text: std.text.from_utf8_lossy(reasoning_buf.view_of()),
+        output_text: lossy_prefix_for_monitor(content_buf.view_of(), MONITOR_TEXT_CAP),
+        reasoning_text: lossy_prefix_for_monitor(reasoning_buf.view_of(), MONITOR_TEXT_CAP),
         response_json: resp_str,
         tool_calls: mon_tools,
     }
@@ -1186,19 +1186,22 @@ priv fn run_non_streaming(
 
 priv fn publish_ui_updates(
     rt: ServerRuntime,
-    info: basalt_blood.engine.ModelInfo,
     push_state: bool,
     push_log_after: Option<u64>,
-) needs { http.SseHub } {
+) needs { basalt_blood.engine.Engine, http.SseHub } {
     let want_state = push_state && http.SseHub.subscriber_count(SSE_TOPIC_STATE) > 0u64
     let want_logs = push_log_after is .Some(_) && http.SseHub.subscriber_count(SSE_TOPIC_LOGS) > 0u64
     if !want_state && !want_logs { return }
+    let info_opt: Option<basalt_blood.engine.ModelInfo> = if want_state {
+        .Some(basalt_blood.engine.Engine.info())
+    } else {
+        .None
+    }
     let now_ns = std.perf.now_ns()
     let (state_frame, log_frame): (Option<str>, Option<str>) = std.sync.Shared.with_mutex(rt.inner) { st =>
-        let sf: Option<str> = if want_state {
-            .Some(format_ui_state_json(st.ui, info, now_ns))
-        } else {
-            .None
+        let sf: Option<str> = match info_opt {
+            .Some(info) => .Some(format_ui_state_json(st.ui, info, now_ns))
+            .None => .None
         }
         let lf: Option<str> = match push_log_after {
             .Some(prev_id) => if want_logs {
@@ -1216,6 +1219,37 @@ priv fn publish_ui_updates(
     if log_frame is .Some(l) {
         let _ = http.SseHub.publish(SSE_TOPIC_LOGS, http.SseFrame { event: "logs", id: "", data: move l })
     }
+}
+
+priv fn get_cached_model_meta(rt: ServerRuntime) -> CachedModelMeta needs { basalt_blood.engine.Engine } {
+    let hit: Option<CachedModelMeta> = std.sync.Shared.with_mutex(rt.inner) { st =>
+        match st.cached_meta {
+            .Some(cm) => .Some(CachedModelMeta {
+                model_id: cm.model_id.clone(),
+                chat_format: cm.chat_format,
+                uses_control_marks: cm.uses_control_marks,
+                hytk_suffix: cm.hytk_suffix.clone(),
+            })
+            .None => .None
+        }
+    }
+    if hit is .Some(cm) { return cm }
+    let info = basalt_blood.engine.Engine.info()
+    let cm = CachedModelMeta {
+        model_id: info.model_id,
+        chat_format: basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format),
+        uses_control_marks: info.uses_control_marks,
+        hytk_suffix: info.hytk_suffix,
+    }
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        st.cached_meta = .Some(CachedModelMeta {
+            model_id: cm.model_id.clone(),
+            chat_format: cm.chat_format,
+            uses_control_marks: cm.uses_control_marks,
+            hytk_suffix: cm.hytk_suffix.clone(),
+        })
+    }
+    cm
 }
 
 priv fn ensure_initial_hw_sample(rt: ServerRuntime) needs { HwTelemetry } {
@@ -1253,10 +1287,9 @@ priv fn handle_exchange_request(
             .Reply(http.Response.no_content())
         }
         ROUTE_APPLY_TEMPLATE => {
-            let info = basalt_blood.engine.Engine.info()
-            let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+            let meta_m = get_cached_model_meta(rt)
             let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
-            let out_json = render_apply_template_json(req.body_bytes(), fmt, info.hytk_suffix, today) catch {
+            let out_json = render_apply_template_json(req.body_bytes(), meta_m.chat_format, meta_m.hytk_suffix, today) catch {
                 err => return .Reply(api_error_response(err))
             }
             .Reply(json_response(200u16, move out_json))
@@ -1358,8 +1391,7 @@ priv fn handle_exchange_request(
             }
             match res {
                 .Ok(body) => {
-                    let info = basalt_blood.engine.Engine.info()
-                    publish_ui_updates(rt, info, true, .None)
+                    publish_ui_updates(rt, true, .None)
                     .Reply(json_response(200u16, move body))
                 }
                 .Err(err) => .Reply(api_error_response(err))
@@ -1367,8 +1399,7 @@ priv fn handle_exchange_request(
         }
         ROUTE_TOTALS_RESET => {
             std.sync.Shared.with_mutex(rt.inner) { mut st => reset_ui_totals(mut st.ui, now_sec) }
-            let info = basalt_blood.engine.Engine.info()
-            publish_ui_updates(rt, info, true, .None)
+            publish_ui_updates(rt, true, .None)
             .Reply(json_response(200u16, "{\"status\":\"reset\",\"previous\":null}"))
         }
         ROUTE_DOCS_SEARCH => {
@@ -1409,8 +1440,7 @@ priv fn handle_exchange_request(
                 let _ = ring_push_log(mut st.ui, "srv", "info", "trim: freed ${rep.trimmed_mib} MiB, rss=${rep.rss_after_mib} MiB", now_ms)
                 prev
             }
-            let info = basalt_blood.engine.Engine.info()
-            publish_ui_updates(rt, info, false, .Some(prev_log))
+            publish_ui_updates(rt, false, .Some(prev_log))
             .Reply(json_response(200u16, format_trim_json(rep)))
         }
         ROUTE_INDEX | ROUTE_API_MONITOR_PAGE => {
@@ -1433,23 +1463,22 @@ priv fn handle_exchange_request(
             .Reply(serve_static_file(StaticAssetSpec { web_dir: wd, rel_a: "fonts", rel_b: f, cache_ctrl: "max-age=86400" }))
         }
         ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
-            let info = basalt_blood.engine.Engine.info()
-            let fmt = basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format)
+            let meta_m = get_cached_model_meta(rt)
             let body_bytes: [u8] = req.body_bytes()
-            let raw_input_str = std.text.from_utf8_lossy(body_bytes)
-            let mon_tools_offered = extract_monitor_tools(body_bytes)
             let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
             let parsed = match req.route_id {
-                ROUTE_CHAT => parse_openai_chat_ex(body_bytes, info.model_id, fmt, info.hytk_suffix, today) catch {
+                ROUTE_CHAT => parse_openai_chat_ex(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today) catch {
                     err => return .Reply(api_error_response(err))
                 }
-                ROUTE_COMPLETIONS => parse_openai_completion(body_bytes, info.model_id) catch {
+                ROUTE_COMPLETIONS => parse_openai_completion(body_bytes, meta_m.model_id) catch {
                     err => return .Reply(api_error_response(err))
                 }
-                _ => parse_anthropic_messages_ex(body_bytes, info.model_id, fmt, info.hytk_suffix, today) catch {
+                _ => parse_anthropic_messages_ex(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today) catch {
                     err => return .Reply(api_error_response(err))
                 }
             }
+            let raw_input_str = lossy_prefix_for_monitor(body_bytes, MONITOR_TEXT_CAP)
+            let mon_tools_offered = monitor_tools_from_defs(parsed.tools)
             let path_lbl = route_path_label(req.route_id)
             let api_lbl = api_kind_name(parsed.kind)
             let rf_lbl = grammar_format_label(parsed.gen.grammar)
@@ -1491,7 +1520,7 @@ priv fn handle_exchange_request(
                     (id, id_str, ms)
                 }
                 let model_name = parsed.model.clone()
-                let outcome = run_non_streaming(parsed, req_id_str.clone(), fid_num, now_sec, info.uses_control_marks, move m)
+                let outcome = run_non_streaming(parsed, req_id_str.clone(), fid_num, now_sec, meta_m.uses_control_marks, move m)
                 let end_ms = unix_now_ms()
                 let end_ns = std.perf.now_ns()
                 let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
@@ -1528,8 +1557,7 @@ priv fn handle_exchange_request(
                     })
                     prev
                 }
-                let info_after = basalt_blood.engine.Engine.info()
-                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                publish_ui_updates(rt, true, .Some(prev_log))
                 return .Reply(move outcome.resp)
             }
 
@@ -1573,16 +1601,20 @@ priv fn handle_exchange_request(
                         format: parsed.chat_format,
                         start_in_reasoning: parsed.start_in_reasoning,
                         parse_tools: parsed.parse_tools,
-                        by_id: info.uses_control_marks,
+                        by_id: meta_m.uses_control_marks,
                         json_answer: parsed.json_answer,
                         hytk_suffix: parsed.hytk_suffix.clone(),
                     },
-                    parsed.tools,
                 )
                 if !parsed.forced_opening.is_empty() {
                     stream_parser.seed_forced_opening(parsed.forced_opening)
                 }
                 let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
+                let oa_prefix = if parsed.kind is .OpenAiChat {
+                    build_openai_chunk_prefix(id_str, now_sec, parsed.model)
+                } else {
+                    std.bytes.Bytes.new()
+                }
                 let fl = ActiveFlight {
                     request_id: meta.request_id,
                     engine_handle: eng_h,
@@ -1599,12 +1631,13 @@ priv fn handle_exchange_request(
                         model: parsed.model,
                         created: now_sec,
                         include_usage: parsed.include_usage,
-                        tools: move parsed.tools,
+                        openai_chunk_prefix: move oa_prefix,
                         tool_index: 0u64,
                         anth_block_idx: 0u64,
                         anth_open_kind: .None,
                         anth_used_tool: false,
                     },
+                    tools: move parsed.tools,
                     parser: move stream_parser,
                     stop_matcher: move stop_matcher,
                     want_logprobs: parsed.top_logprobs >= 0i32,
@@ -1616,12 +1649,12 @@ priv fn handle_exchange_request(
                     pending_sse_pos: 0u64,
                     pending_done: false,
                 }
-                st.flights.insert(id, move fl)
+                st.flights.insert(id, std.Box.new(move fl))
                 st.req_to_flight.insert(meta.request_id, id)
                 st.m.active_streams.inc()
                 id
             }
-            publish_ui_updates(rt, info, true, .None)
+            publish_ui_updates(rt, true, .None)
             let head = http.ResponseHead.sse()
             .Pull { head: move head, flight: http.FlightId.new(fid) }
         }
@@ -1639,12 +1672,13 @@ priv fn handle_exchange_pull(
     std.sys.Clock,
 } {
     let fid: u64 = flight.raw()
-    let fl_opt: Option<ActiveFlight> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+    let fl_box_opt: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         st.flights.remove(fid)
     }
-    let .Some(fl) = fl_opt else {
+    let .Some(fl_box) = fl_box_opt else {
         return .Done
     }
+    let fl = fl_box.take()
     let ActiveFlight {
         request_id,
         engine_handle,
@@ -1654,6 +1688,7 @@ priv fn handle_exchange_pull(
         got_first_token,
         prompt_tokens_est,
         emit,
+        tools,
         parser,
         stop_matcher,
         want_logprobs,
@@ -1670,7 +1705,7 @@ priv fn handle_exchange_pull(
         sent_header = true
         match emit.kind {
             .OpenAiChat => {
-                write_openai_chat_sse_delta(mut out, emit.req_id_str, emit.created, emit.model, true, b"", b"", b"")
+                write_openai_chat_sse_delta_prefixed(mut out, emit.openai_chunk_prefix.view_of(), true, b"", b"", b"")
             }
             .AnthropicMessages => {
                 write_anthropic_sse_start(mut out, emit.req_id_str, emit.model, prompt_tokens_est)
@@ -1694,6 +1729,7 @@ priv fn handle_exchange_pull(
             got_first_token,
             prompt_tokens_est,
             emit,
+            tools,
             parser,
             stop_matcher,
             want_logprobs,
@@ -1705,8 +1741,9 @@ priv fn handle_exchange_pull(
             pending_sse_pos,
             pending_done,
         }
+        fl_box.set(move updated)
         std.sync.Shared.with_mutex(rt.inner) { mut st =>
-            st.flights.insert(fid, move updated)
+            st.flights.insert(fid, move fl_box)
         }
         return .More
     }
@@ -1747,12 +1784,13 @@ priv fn handle_exchange_pull(
                     }
                 } else {
                     let hit_any = false
-                    parser.feed(text) { ch, sl =>
+                    parser.feed(text, tools) { ch, sl =>
                         match ch {
                             .Content => {
                                 let hit = stop_matcher.push(sl) { safe_sl =>
                                     emit_parsed_channel_to_sse(
                                         mut emit,
+                                        tools,
                                         .Content,
                                         safe_sl,
                                         mut out,
@@ -1768,6 +1806,7 @@ priv fn handle_exchange_pull(
                             .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
                                 emit_parsed_channel_to_sse(
                                     mut emit,
+                                    tools,
                                     .ToolCallJson,
                                     sl,
                                     mut out,
@@ -1781,6 +1820,7 @@ priv fn handle_exchange_pull(
                             .Reasoning => {
                                 emit_parsed_channel_to_sse(
                                     mut emit,
+                                    tools,
                                     .Reasoning,
                                     sl,
                                     mut out,
@@ -1801,70 +1841,55 @@ priv fn handle_exchange_pull(
                 if pending_sse_pos < pending_sse.len() {
                     drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
                 }
-                let rid_copy = emit.req_id_str.clone()
+                let has_output = out.len() > 0u64 || pending_sse_pos < pending_sse.len()
+                let hit_silent_cap = !has_output
+                    && (silent_steps + 1u64 >= PULL_MAX_SILENT_STEPS || (now_ns - pull_t0) >= PULL_MAX_SILENT_NS)
+                if has_output || hit_silent_cap {
+                    if hit_silent_cap {
+                        // Emit a standard WHATWG SSE comment keepalive so pkg/http resets empty_pulls,
+                        // reverse proxies stay alive, and the reactor remains responsive to other requests.
+                        out.push_bytes(b": keep-alive\n\n")
+                    }
+                    let updated = ActiveFlight {
+                        request_id,
+                        engine_handle,
+                        sent_header,
+                        started_ns,
+                        first_token_ns,
+                        got_first_token,
+                        prompt_tokens_est,
+                        emit,
+                        tools,
+                        parser,
+                        stop_matcher,
+                        want_logprobs,
+                        lp_buf,
+                        mon_output,
+                        mon_reasoning,
+                        mon_tools,
+                        pending_sse,
+                        pending_sse_pos,
+                        pending_done,
+                    }
+                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                        if observe_ttft {
+                            let dt_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                            st.m.ttft_seconds.observe(dt_s)
+                        }
+                        ui_note_tokens(mut st.ui, updated.emit.req_id_str, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
+                        fl_box.set(move updated)
+                        st.flights.insert(fid, move fl_box)
+                    }
+                    return .More
+                }
                 std.sync.Shared.with_mutex(rt.inner) { mut st =>
                     if observe_ttft {
                         let dt_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
                         st.m.ttft_seconds.observe(dt_s)
                     }
-                    ui_note_tokens(mut st.ui, rid_copy, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
-                }
-                if out.len() > 0u64 || pending_sse_pos < pending_sse.len() {
-                    let updated = ActiveFlight {
-                        request_id,
-                        engine_handle,
-                        sent_header,
-                        started_ns,
-                        first_token_ns,
-                        got_first_token,
-                        prompt_tokens_est,
-                        emit,
-                        parser,
-                        stop_matcher,
-                        want_logprobs,
-                        lp_buf,
-                        mon_output,
-                        mon_reasoning,
-                        mon_tools,
-                        pending_sse,
-                        pending_sse_pos,
-                        pending_done,
-                    }
-                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                        st.flights.insert(fid, move updated)
-                    }
-                    return .More
+                    ui_note_tokens(mut st.ui, emit.req_id_str, now_ns, token_count, draft_len, drafts_offered, drafts_accepted)
                 }
                 silent_steps += 1u64
-                if silent_steps >= PULL_MAX_SILENT_STEPS || (now_ns - pull_t0) >= PULL_MAX_SILENT_NS {
-                    // Emit a standard WHATWG SSE comment keepalive so pkg/http resets empty_pulls,
-                    // reverse proxies stay alive, and the reactor remains responsive to other requests.
-                    out.push_bytes(b": keep-alive\n\n")
-                    let updated = ActiveFlight {
-                        request_id,
-                        engine_handle,
-                        sent_header,
-                        started_ns,
-                        first_token_ns,
-                        got_first_token,
-                        prompt_tokens_est,
-                        emit,
-                        parser,
-                        stop_matcher,
-                        want_logprobs,
-                        lp_buf,
-                        mon_output,
-                        mon_reasoning,
-                        mon_tools,
-                        pending_sse,
-                        pending_sse_pos,
-                        pending_done,
-                    }
-                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                        st.flights.insert(fid, move updated)
-                    }
-                    return .More
-                }
             }
             .Done {
                 finish_reason,
@@ -1882,12 +1907,13 @@ priv fn handle_exchange_pull(
                 draft_windows,
             } => {
                 if !(emit.kind is .OpenAiCompletion) && !(stop_matcher.hit is .Some(_)) {
-                    parser.finish(finish_reason == "length") { ch, sl =>
+                    parser.finish(finish_reason == "length", tools) { ch, sl =>
                         match ch {
                             .Content => {
                                 let _ = stop_matcher.push(sl) { safe_sl =>
                                     emit_parsed_channel_to_sse(
                                         mut emit,
+                                        tools,
                                         .Content,
                                         safe_sl,
                                         mut out,
@@ -1902,6 +1928,7 @@ priv fn handle_exchange_pull(
                             .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
                                 emit_parsed_channel_to_sse(
                                     mut emit,
+                                    tools,
                                     .ToolCallJson,
                                     sl,
                                     mut out,
@@ -1915,6 +1942,7 @@ priv fn handle_exchange_pull(
                             .Reasoning => {
                                 emit_parsed_channel_to_sse(
                                     mut emit,
+                                    tools,
                                     .Reasoning,
                                     sl,
                                     mut out,
@@ -1939,6 +1967,7 @@ priv fn handle_exchange_pull(
                     } else {
                         emit_parsed_channel_to_sse(
                             mut emit,
+                            tools,
                             .Content,
                             safe_sl,
                             mut out,
@@ -2065,8 +2094,7 @@ priv fn handle_exchange_pull(
                     })
                     prev
                 }
-                let info_after = basalt_blood.engine.Engine.info()
-                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                publish_ui_updates(rt, true, .Some(prev_log))
                 if more_pending {
                     let updated = ActiveFlight {
                         request_id,
@@ -2077,6 +2105,7 @@ priv fn handle_exchange_pull(
                         got_first_token,
                         prompt_tokens_est,
                         emit,
+                        tools,
                         parser,
                         stop_matcher,
                         want_logprobs,
@@ -2088,8 +2117,9 @@ priv fn handle_exchange_pull(
                         pending_sse_pos,
                         pending_done: true,
                     }
+                    fl_box.set(move updated)
                     std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                        st.flights.insert(fid, move updated)
+                        st.flights.insert(fid, move fl_box)
                     }
                     return .More
                 }
@@ -2136,8 +2166,7 @@ priv fn handle_exchange_pull(
                     })
                     prev
                 }
-                let info_after = basalt_blood.engine.Engine.info()
-                publish_ui_updates(rt, info_after, true, .Some(prev_log))
+                publish_ui_updates(rt, true, .Some(prev_log))
                 return .Done
             }
         }
@@ -2153,7 +2182,7 @@ priv fn handle_exchange_close(
     std.sys.Clock,
 } {
     http.SseHub.unsubscribe_all(meta.conn_id)
-    let abandoned: Option<ActiveFlight> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+    let abandoned: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         if st.req_to_flight.remove(meta.request_id) is .Some(fid) {
             st.m.active_streams.dec()
             st.flights.remove(fid)
@@ -2161,7 +2190,8 @@ priv fn handle_exchange_close(
             .None
         }
     }
-    if abandoned is .Some(fl) {
+    if abandoned is .Some(fl_box) {
+        let fl = fl_box.take()
         if fl.engine_handle != 0u64 {
             basalt_blood.engine.Engine.cancel(fl.engine_handle)
             basalt_blood.engine.Engine.release(fl.engine_handle)
@@ -2203,8 +2233,7 @@ priv fn handle_exchange_close(
             })
             prev
         }
-        let info_after = basalt_blood.engine.Engine.info()
-        publish_ui_updates(rt, info_after, true, .Some(prev_log))
+        publish_ui_updates(rt, true, .Some(prev_log))
     }
 }
 

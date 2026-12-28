@@ -2,7 +2,7 @@
 
 A native, Python-free OpenAI- and Anthropic-compatible LLM inference server written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`) for [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (the NVIDIA Ada Lovelace `sm_89` fork of [Basalt](https://basaltllm.com)).
 
-`basalt-blood` replaces the Python HTTP server and subprocess pipe IPC with a single compiled native binary (`~3.3 MB`, `~4 MiB` idle RSS) that loads `basalt_capi.dll` directly in-process via C FFI, serves Basalt-Ada's Web UI and live NVML telemetry, and streams responses with zero steady-state heap allocations on the SSE hot path.
+`basalt-blood` replaces the Python HTTP server and subprocess pipe IPC with a single compiled native binary (`~3.66 MB` with `--lto full`, `~4 MiB` idle RSS) that loads `basalt_capi.dll` directly in-process via C FFI, serves Basalt-Ada's Web UI and live NVML telemetry, and streams responses with zero steady-state heap allocations on the SSE hot path.
 
 ---
 
@@ -59,7 +59,7 @@ All live benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_
 | Parallel tool calls + `ENOENT` error recovery | Broken (`tool_calls` history dropped) | **PASS** (2 parallel calls, reversed `tool_call_id` results reordered, recovered `primary.txt → backup.txt`) |
 | `tool_choice` (`auto`, `none`, `required`, named) & prose safety | Unparsed / false-triggered on code blocks | **PASS** (`high`+`required` post-`</think>` injection, `none` → `stop`, Markdown `<tool_call>` examples → `0` calls) |
 | Sustained 5-turn agentic workload (`--ple-io ram`) | Broken | `prompt_ms`: **`645.1 ms → 103.8 ms`**, `cache_n`: **`0 → 808`**, decode **`118.5 → 220.1 tok/s`** |
-| Host SSE overhead (`--bench-loopback`, ABBA 10×256 tok) | `~40 ns/tok`, `0` steady allocs | **`41.0 ns/tok`** OpenAI, **`34.0 ns/tok`** Anthropic, **`0` steady heap allocs**, **`4000 KiB` RSS** |
+| Host SSE overhead (`--bench-loopback`, ABBA 10×256 tok) | `~40 ns/tok`, `0` steady allocs | **`27.0 ns/tok`** OpenAI (`11.9 ns` prefixed frame), **`12.0 ns/tok`** Anthropic, **`0` steady heap allocs**, **`4012 KiB` RSS** |
 
 ---
 
@@ -118,12 +118,19 @@ All live benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_
 ## Build & Test
 
 ```powershell
-# Type-check, run all deterministic unit & HTTP/SSE wire tests (no GPU needed), and lint
-blood check
+# Type-check, run all deterministic unit & HTTP/SSE wire tests (no GPU needed), lint, and microbench
+blood check --all-errors
 blood test
 blood lint
+blood bench
 
-# Build optimized release binary
+# Fast inner-loop development check (optional resident compiler daemon, ~14% faster warm checks)
+$env:BLOOD_DAEMON = "1"; blood check
+
+# Build optimized release binary (full LTO shrinks binary by ~190 KB and improves cross-module inlining)
+blood build basalt_blood.main --opt 3 --lto full -o basalt-blood.exe
+
+# Faster incremental release build during development
 blood build basalt_blood.main --opt 3 --lto thin -o basalt-blood.exe
 
 # Run built-in zero-allocation SSE loopback benchmark (no GPU needed)

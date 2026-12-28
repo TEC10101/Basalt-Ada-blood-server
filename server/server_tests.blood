@@ -722,3 +722,35 @@ test "BasaltExchange handles Mistral 5 Nano streaming tool calls end-to-end" {
         assert std.json.Cursor.new(s.call_args).field("path")?.as_str()? == "status.txt"
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_sse_writers(prefix: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let total: u64 = 0u64
+    for _ in 0u64..16u64 {
+        out.clear()
+        write_openai_chat_sse_delta_prefixed(mut out, prefix, false, b" token", b"", b"")
+        total += out.len()
+        out.clear()
+        write_anthropic_sse_delta(mut out, 0u64, b"text_delta", b"text", b" token")
+        total += out.len()
+    }
+    total
+}
+
+test "Prefixed OpenAI and fast-path Anthropic SSE delta writers allocate zero heap memory and match full format" {
+    let prefix = build_openai_chunk_prefix(b"chatcmpl-9", 1700000000u64, b"Qwen4-35B-A3B")
+    let out_pref = std.bytes.Bytes.with_capacity(512u64)
+    let out_full = std.bytes.Bytes.with_capacity(512u64)
+    write_openai_chat_sse_delta_prefixed(mut out_pref, prefix.view_of(), false, b"Hello \"world\"\n", b"", b"")
+    write_openai_chat_sse_delta(mut out_full, b"chatcmpl-9", 1700000000u64, b"Qwen4-35B-A3B", false, b"Hello \"world\"\n", b"", b"")
+    assert out_pref.view_of().eq(out_full.view_of())
+
+    let out_r1 = std.bytes.Bytes.with_capacity(512u64)
+    let out_r2 = std.bytes.Bytes.with_capacity(512u64)
+    write_openai_chat_sse_delta_prefixed(mut out_r1, prefix.view_of(), false, b"", b"Thinking...", b"")
+    write_openai_chat_sse_delta(mut out_r2, b"chatcmpl-9", 1700000000u64, b"Qwen4-35B-A3B", false, b"", b"Thinking...", b"")
+    assert out_r1.view_of().eq(out_r2.view_of())
+
+    let total = run_zero_alloc_sse_writers(prefix.view_of(), mut out_pref)
+    assert total > 0u64
+}

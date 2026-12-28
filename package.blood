@@ -68,6 +68,7 @@ Package {
         common: Link {
             c_sources: ["c_src/platform_dl.c"]
             include_dirs: ["c_src"]
+            c_flags: ["-O3"]
         }
     }
 }

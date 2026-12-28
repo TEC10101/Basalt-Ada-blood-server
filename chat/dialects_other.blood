@@ -215,36 +215,27 @@ priv fn push_gemma4_arg(mut out: std.bytes.Bytes, c: std.json.Cursor, escape_key
         }
         .Object => {
             out.push_byte('{')
-            let pairs: Vec<(str, str)> = []
+            let keys: Vec<str> = []
+            let vals: Vec<std.json.Cursor> = []
             let cur = c
             loop {
                 let .Some(f) = cur.next_field()? else { break }
-                let k = f.key_str()?
-                let vb = std.bytes.Bytes.with_capacity(32u64)
-                push_gemma4_arg(mut vb, f.value, escape_keys)?
-                pairs.push((k, vb.to_str() ?? "null"))
+                keys.push(f.key_str()?)
+                vals.push(f.value)
             }
-            for i in 1u64..pairs.len() {
-                let kp = pairs[i].0.clone()
-                let vp = pairs[i].1.clone()
-                let j = i
-                while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
-                    pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
-                    j -= 1u64
-                }
-                pairs[j] = (kp, vp)
-            }
-            for i in 0u64..pairs.len() {
+            let order = sort_key_order(keys)
+            for i in 0u64..order.len() {
+                let idx = order[i]
                 if i > 0u64 { out.push_byte(',') }
                 if escape_keys {
                     out.push_str("<|\"|>")
-                    out.push_str(pairs[i].0)
+                    out.push_str(keys[idx])
                     out.push_str("<|\"|>")
                 } else {
-                    out.push_str(pairs[i].0)
+                    out.push_str(keys[idx])
                 }
                 out.push_byte(':')
-                out.push_str(pairs[i].1)
+                push_gemma4_arg(mut out, vals[idx], escape_keys)?
             }
             out.push_byte('}')
         }
@@ -252,20 +243,27 @@ priv fn push_gemma4_arg(mut out: std.bytes.Bytes, c: std.json.Cursor, escape_key
 }
 
 priv fn push_gemma4_params(mut out: std.bytes.Bytes, props: std.json.Cursor) fails { std.json.Bad } {
-    let pairs: Vec<(str, str)> = []
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Cursor> = []
     let cur = props
     loop {
         let .Some(f) = cur.next_field()? else { break }
-        let k = f.key_str()?
-        let v = f.value
-        let vb = std.bytes.Bytes.with_capacity(64u64)
-        vb.push_byte('{')
+        keys.push(f.key_str()?)
+        vals.push(f.value)
+    }
+    let order = sort_key_order(keys)
+    for i in 0u64..order.len() {
+        let idx = order[i]
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(keys[idx])
+        out.push_str(":{")
+        let v = vals[idx]
         let comma = false
         if v.opt_str("description")? is .Some(d) {
             if !d.is_empty() {
-                vb.push_str("description:<|\"|>")
-                vb.push_str(d)
-                vb.push_str("<|\"|>")
+                out.push_str("description:<|\"|>")
+                out.push_str(d)
+                out.push_str("<|\"|>")
                 comma = true
             }
         }
@@ -273,61 +271,44 @@ priv fn push_gemma4_params(mut out: std.bytes.Bytes, props: std.json.Cursor) fai
         let vt_up = to_ascii_upper(vtype)
         if vt_up == "STRING" {
             if v.opt_field("enum")? is .Some(ec) {
-                if comma { vb.push_byte(',') }
-                vb.push_str("enum:")
-                push_gemma4_arg(mut vb, ec, true)?
+                if comma { out.push_byte(',') }
+                out.push_str("enum:")
+                push_gemma4_arg(mut out, ec, true)?
                 comma = true
             }
         } else if vt_up == "OBJECT" {
             if v.opt_field("properties")? is .Some(subp) {
                 if subp.kind()? is .Object {
-                    if comma { vb.push_byte(',') }
-                    vb.push_str("properties:{")
-                    push_gemma4_params(mut vb, subp)?
-                    vb.push_byte('}')
+                    if comma { out.push_byte(',') }
+                    out.push_str("properties:{")
+                    push_gemma4_params(mut out, subp)?
+                    out.push_byte('}')
                     comma = true
                 }
             }
             if v.opt_field("required")? is .Some(rc) {
                 if rc.kind()? is .Array {
-                    if comma { vb.push_byte(',') }
-                    vb.push_str("required:[")
+                    if comma { out.push_byte(',') }
+                    out.push_str("required:[")
                     let rcur = rc
                     let rf = true
                     loop {
                         let .Some(ri) = rcur.next_elem()? else { break }
-                        if !rf { vb.push_byte(',') }
+                        if !rf { out.push_byte(',') }
                         rf = false
-                        vb.push_str("<|\"|>")
-                        vb.push_str(ri.as_str()?)
-                        vb.push_str("<|\"|>")
+                        out.push_str("<|\"|>")
+                        out.push_str(ri.as_str()?)
+                        out.push_str("<|\"|>")
                     }
-                    vb.push_byte(']')
+                    out.push_byte(']')
                     comma = true
                 }
             }
         }
-        if comma { vb.push_byte(',') }
-        vb.push_str("type:<|\"|>")
-        vb.push_str(vt_up)
-        vb.push_str("<|\"|>}")
-        pairs.push((k, vb.to_str() ?? "{}"))
-    }
-    for i in 1u64..pairs.len() {
-        let kp = pairs[i].0.clone()
-        let vp = pairs[i].1.clone()
-        let j = i
-        while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
-            pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
-            j -= 1u64
-        }
-        pairs[j] = (kp, vp)
-    }
-    for i in 0u64..pairs.len() {
-        if i > 0u64 { out.push_byte(',') }
-        out.push_str(pairs[i].0)
-        out.push_byte(':')
-        out.push_str(pairs[i].1)
+        if comma { out.push_byte(',') }
+        out.push_str("type:<|\"|>")
+        out.push_str(vt_up)
+        out.push_str("<|\"|>}")
     }
 }
 
@@ -477,30 +458,21 @@ pub fn format_gemma4_segments(
             let _ = try {
                 let ac = std.json.Cursor.new(if tc.arguments_json.trim().is_empty() { "{}" } else { tc.arguments_json })
                 if ac.kind()? is .Object {
-                    let pairs: Vec<(str, str)> = []
+                    let keys: Vec<str> = []
+                    let vals: Vec<std.json.Cursor> = []
                     let cur = ac
                     loop {
                         let .Some(f) = cur.next_field()? else { break }
-                        let k = f.key_str()?
-                        let vb = std.bytes.Bytes.with_capacity(32u64)
-                        push_gemma4_arg(mut vb, f.value, false)?
-                        pairs.push((k, vb.to_str() ?? "null"))
+                        keys.push(f.key_str()?)
+                        vals.push(f.value)
                     }
-                    for i in 1u64..pairs.len() {
-                        let kp = pairs[i].0.clone()
-                        let vp = pairs[i].1.clone()
-                        let j = i
-                        while j > 0u64 && str_gt(pairs[j - 1u64].0, kp) {
-                            pairs[j] = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
-                            j -= 1u64
-                        }
-                        pairs[j] = (kp, vp)
-                    }
-                    for i in 0u64..pairs.len() {
+                    let order = sort_key_order(keys)
+                    for i in 0u64..order.len() {
+                        let idx = order[i]
                         if i > 0u64 { cb.push_byte(',') }
-                        cb.push_str(pairs[i].0)
+                        cb.push_str(keys[idx])
                         cb.push_byte(':')
-                        cb.push_str(pairs[i].1)
+                        push_gemma4_arg(mut cb, vals[idx], false)?
                     }
                     true
                 } else {
@@ -880,6 +852,36 @@ pub fn format_glm5next_segments(
 // 5. Hy4-flash (`serve/models/hy4flash.py` + `hy4_flash_chat_template.jinja`)
 // ---------------------------------------------------------------------------
 
+priv fn push_hy4_tools_block(
+    tools: [ToolDef],
+    sfx: str,
+    mut segs: Vec<basalt_blood.engine.PromptSegment>,
+) {
+    let tcs_open = "<tool_calls${sfx}>"
+    let tcs_close = "</tool_calls${sfx}>"
+    let tc_open = "<tool_call${sfx}>"
+    let tc_close = "</tool_call${sfx}>"
+    let ak_open = "<arg_key${sfx}>"
+    let ak_close = "</arg_key${sfx}>"
+    let av_open = "<arg_value${sfx}>"
+    let av_close = "</arg_value${sfx}>"
+    push_seg(mut segs, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
+    for ti in 0u64..tools.len() {
+        if ti > 0u64 { push_seg(mut segs, "\n", false) }
+        let t = tools[ti]
+        let tb = std.bytes.Bytes.with_capacity(256u64)
+        tb.push_str("{\"name\": ")
+        std.json.push_str(mut tb, t.name)
+        tb.push_str(", \"description\": ")
+        std.json.push_str(mut tb, t.description)
+        tb.push_str(", \"parameters\": ")
+        tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
+        tb.push_byte('}')
+        push_seg(mut segs, tb.to_str() ?? "{}", false)
+    }
+    push_seg(mut segs, "\n</tools>\n\nFor function call returns, you should first print $tcs_open\nFor each function call, you should return object like:\n$tc_open{function-name}$ak_open{arg-key-1}$ak_close$av_open{arg-value-1}$av_close$ak_open{arg-key-2}$ak_close$av_open{arg-value-2}$av_close...$tc_close\nAt the end of function call returns, you should print $tcs_close", false)
+}
+
 pub fn format_hy4flash_segments(
     messages: [ChatMessage],
     opts: TemplateOptions,
@@ -919,21 +921,7 @@ pub fn format_hy4flash_segments(
         push_seg(mut segs, "system", false)
         push_seg(mut segs, hy_mid, true)
         if opts.tools.len() > 0u64 {
-            push_seg(mut segs, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
-            for ti in 0u64..opts.tools.len() {
-                if ti > 0u64 { push_seg(mut segs, "\n", false) }
-                let t = opts.tools[ti]
-                let tb = std.bytes.Bytes.with_capacity(256u64)
-                tb.push_str("{\"name\": ")
-                std.json.push_str(mut tb, t.name)
-                tb.push_str(", \"description\": ")
-                std.json.push_str(mut tb, t.description)
-                tb.push_str(", \"parameters\": ")
-                tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
-                tb.push_byte('}')
-                push_seg(mut segs, tb.to_str() ?? "{}", false)
-            }
-            push_seg(mut segs, "\n</tools>\n\nFor function call returns, you should first print $tcs_open\nFor each function call, you should return object like:\n$tc_open{function-name}$ak_open{arg-key-1}$ak_close$av_open{arg-value-1}$av_close$ak_open{arg-key-2}$ak_close$av_open{arg-value-2}$av_close...$tc_close\nAt the end of function call returns, you should print $tcs_close", false)
+            push_hy4_tools_block(opts.tools, sfx, mut segs)
         }
         push_seg(mut segs, rm_tok, true)
         push_seg(mut segs, "reasoning_effort:$eff", false)
@@ -955,21 +943,7 @@ pub fn format_hy4flash_segments(
             push_seg(mut segs, hy_mid, true)
             if oi == 0u64 {
                 if opts.tools.len() > 0u64 {
-                    push_seg(mut segs, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false)
-                    for ti in 0u64..opts.tools.len() {
-                        if ti > 0u64 { push_seg(mut segs, "\n", false) }
-                        let t = opts.tools[ti]
-                        let tb = std.bytes.Bytes.with_capacity(256u64)
-                        tb.push_str("{\"name\": ")
-                        std.json.push_str(mut tb, t.name)
-                        tb.push_str(", \"description\": ")
-                        std.json.push_str(mut tb, t.description)
-                        tb.push_str(", \"parameters\": ")
-                        tb.push_str(format_json_py(if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }, PyJsonStyle {}))
-                        tb.push_byte('}')
-                        push_seg(mut segs, tb.to_str() ?? "{}", false)
-                    }
-                    push_seg(mut segs, "\n</tools>\n\nFor function call returns, you should first print $tcs_open\nFor each function call, you should return object like:\n$tc_open{function-name}$ak_open{arg-key-1}$ak_close$av_open{arg-value-1}$av_close$ak_open{arg-key-2}$ak_close$av_open{arg-value-2}$av_close...$tc_close\nAt the end of function call returns, you should print $tcs_close", false)
+                    push_hy4_tools_block(opts.tools, sfx, mut segs)
                     if !m.content.is_empty() { push_seg(mut segs, "\n\n", false) }
                 }
                 push_seg(mut segs, m.content, false)

@@ -728,6 +728,10 @@ priv struct LiveFlight {
     draft_ids: [i32; 32]
     draft_conf: [f32; 32]
     n_draft: i32
+    sfx_cached: bool
+    sfx_ids: [i32; 32]
+    sfx_k: i32
+    sfx_match: i32
     drafter_before: bool
     drafter_after: bool
     pending_eos: bool
@@ -1248,24 +1252,28 @@ priv fn tokenize_append(
     }
     let n_seg: u64 = cnt_cell.value
     if n_seg == 0u64 { return BASALT_OK }
-    let seg_toks: Vec<i32> = Vec.filled(n_seg, 0i32)
+    let old_len: u64 = dst.len()
+    dst.reserve(n_seg)
+    for _ in 0u64..n_seg {
+        dst.push(0i32)
+    }
+    let dst_sl = dst.slice_mut(old_len, old_len + n_seg)
     let rc_tok = BasaltCapiIndirect.tokenize(
         tbl.fp_tokenize,
         model_h,
         text,
         text.len(),
         flags,
-        mut seg_toks,
+        mut dst_sl,
         n_seg,
         mut cnt_cell,
     )
     if rc_tok != BASALT_OK {
+        dst.truncate(old_len)
         return rc_tok
     }
     let keep = if cnt_cell.value < n_seg { cnt_cell.value } else { n_seg }
-    for i in 0u64..keep {
-        dst.push(seg_toks[i])
-    }
+    dst.truncate(old_len + keep)
     BASALT_OK
 }
 
@@ -1300,7 +1308,7 @@ priv fn append_detok_bytes(mut st: LiveState, mut fl: LiveFlight, tok: i32) need
     }
 }
 
-priv fn push_detok_raw(mut st: LiveState, tok: i32, mut dst: std.bytes.Bytes) needs { BasaltCapiIndirect } {
+priv fn detok_into_scratch(mut st: LiveState, tok: i32) -> u64 needs { BasaltCapiIndirect } {
     let dlen = U64Cell { value: 0u64 }
     let rc_d = BasaltCapiIndirect.detokenize_token(
         st.tbl.fp_detokenize_token,
@@ -1310,17 +1318,14 @@ priv fn push_detok_raw(mut st: LiveState, tok: i32, mut dst: std.bytes.Bytes) ne
         256u64,
         mut dlen,
     )
-    if rc_d == BASALT_OK && dlen.value > 0u64 && dlen.value <= 256u64 {
-        dst.push_bytes(st.detok_buf[0u64..dlen.value])
-    }
+    if rc_d == BASALT_OK && dlen.value <= 256u64 { dlen.value } else { 0u64 }
 }
 
-priv fn push_lp_entry_json(mut st: LiveState, tid: i32, lp: f32, mut out: std.bytes.Bytes) needs { BasaltCapiIndirect } {
-    let raw = std.bytes.Bytes.with_capacity(32u64)
-    push_detok_raw(mut st, tid, mut raw)
-    let rb = raw.view_of()
+priv fn push_lp_fields_json(mut st: LiveState, tid: i32, lp: f32, mut out: std.bytes.Bytes) needs { BasaltCapiIndirect } {
+    let dlen = detok_into_scratch(mut st, tid)
+    let rb = st.detok_buf[0u64..dlen]
     out.push_str("{\"token\":")
-    std.json.push_str(mut out, std.text.from_utf8_lossy(rb))
+    std.json.push_str_bytes(mut out, rb)
     out.push_str(",\"logprob\":")
     let scaled: i64 = (lp.to_f64() * 10_000.0).to_i64()
     let abs_s: i64 = if scaled < 0i64 { out.push_byte('-'); -scaled } else { scaled }
@@ -1336,7 +1341,7 @@ priv fn push_lp_entry_json(mut st: LiveState, tid: i32, lp: f32, mut out: std.by
         if bi > 0u64 { out.push_byte(',') }
         out.push_u64(rb[bi].to_u64())
     }
-    out.push_str("]}")
+    out.push_byte(']')
 }
 
 priv fn format_logprob_entries_json(mut st: LiveState, rows: [BasaltLogprobRow], count: u64) -> str needs { BasaltCapiIndirect } {
@@ -1345,31 +1350,13 @@ priv fn format_logprob_entries_json(mut st: LiveState, rows: [BasaltLogprobRow],
     for i in 0u64..n {
         if i > 0u64 { out.push_byte(',') }
         let row = rows[i]
-        let raw = std.bytes.Bytes.with_capacity(32u64)
-        push_detok_raw(mut st, row.token_id, mut raw)
-        let rb = raw.view_of()
-        out.push_str("{\"token\":")
-        std.json.push_str(mut out, std.text.from_utf8_lossy(rb))
-        out.push_str(",\"logprob\":")
-        let scaled: i64 = (row.token_logprob.to_f64() * 10_000.0).to_i64()
-        let abs_s: i64 = if scaled < 0i64 { out.push_byte('-'); -scaled } else { scaled }
-        out.push_i64(abs_s / 10_000i64)
-        out.push_byte('.')
-        let frac = abs_s % 10_000i64
-        if frac < 1000i64 { out.push_byte('0') }
-        if frac < 100i64 { out.push_byte('0') }
-        if frac < 10i64 { out.push_byte('0') }
-        out.push_i64(frac)
-        out.push_str(",\"bytes\":[")
-        for bi in 0u64..rb.len() {
-            if bi > 0u64 { out.push_byte(',') }
-            out.push_u64(rb[bi].to_u64())
-        }
-        out.push_str("],\"top_logprobs\":[")
+        push_lp_fields_json(mut st, row.token_id, row.token_logprob, mut out)
+        out.push_str(",\"top_logprobs\":[")
         let tk: u64 = if row.top_count <= 0i32 { 0u64 } else if row.top_count > 64i32 { 64u64 } else { row.top_count.to_u64() }
         for j in 0u64..tk {
             if j > 0u64 { out.push_byte(',') }
-            push_lp_entry_json(mut st, row.top_ids[j], row.top_logprobs[j], mut out)
+            push_lp_fields_json(mut st, row.top_ids[j], row.top_logprobs[j], mut out)
+            out.push_byte('}')
         }
         out.push_str("]}")
     }
@@ -1688,6 +1675,10 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 draft_ids: [0i32; 32],
                 draft_conf: [0.0f32; 32],
                 n_draft: 0i32,
+                sfx_cached: false,
+                sfx_ids: [0i32; 32],
+                sfx_k: 0i32,
+                sfx_match: 0i32,
                 drafter_before: false,
                 drafter_after: false,
                 pending_eos: false,
@@ -1742,15 +1733,23 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 && st.tbl.fp_session_draft_end != 0u64
 
             // Select verify window width T: DFlash2 neural drafts vs SuffixDrafter prompt lookup
-            let sfx_buf: [i32; 32] = [0i32; 32]
+            // Reuse the suffix proposal cached at the end of the previous window when available.
+            let sfx_buf: [i32; 32] = fl.sfx_ids
             let from_sfx: bool = false
             let sfx_match: i32 = 0i32
             let win_t: i32 = 1i32
             if can_spec && !fl.first_window {
                 let max_dr: i32 = st.max_window - 1i32
                 let is_tree: bool = fl.n_draft > 0i32 && fl.draft_conf[0u64] > 1.5f32
-                let sfx_k: i32 = st.sfx.propose(max_dr, mut sfx_buf)
-                sfx_match = st.sfx.last_match
+                let sfx_k: i32 = if fl.sfx_cached {
+                    sfx_match = fl.sfx_match
+                    fl.sfx_k
+                } else {
+                    let k = st.sfx.propose(max_dr, mut sfx_buf)
+                    sfx_match = st.sfx.last_match
+                    k
+                }
+                fl.sfx_cached = false
                 let allow_override: bool = sfx_match >= basalt_blood.engine.SUFFIX_LONG_ORDER
                     && (is_tree || fl.n_draft == 0i32 || fl.draft_conf[0u64] < 0.85f32)
                 let usable_sfx: bool = sfx_k > 0i32
@@ -1985,10 +1984,12 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 fl.next_input_token = anchor
                 if can_neural_draft {
                     let max_dr: i32 = st.max_window - 1i32
-                    // Skip launching GPU drafter when prompt lookup already has a long high-confidence exact match
-                    let pre_buf: [i32; 32] = [0i32; 32]
-                    let pre_k: i32 = st.sfx.propose(max_dr, mut pre_buf)
+                    // Compute suffix lookup once and cache it on `fl` for the next window's verify decision.
+                    let pre_k: i32 = st.sfx.propose(max_dr, mut fl.sfx_ids)
                     let pre_match: i32 = st.sfx.last_match
+                    fl.sfx_k = pre_k
+                    fl.sfx_match = pre_match
+                    fl.sfx_cached = true
                     let skip_for_sfx: bool = basalt_blood.engine.suffix_replaces_launch(
                         pre_match,
                         pre_k,

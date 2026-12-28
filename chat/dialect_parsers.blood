@@ -273,7 +273,19 @@ priv fn gemma4_step(mut p: Gemma4StreamParser, emit: (ChannelKind, [u8]) -> ()) 
 }
 
 pub fn Gemma4StreamParser.feed(mut p: Gemma4StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if ((p.state is .Reasoning && !p.fresh) || p.state is .Content)
+            && delta.find_byte(0u64, n, '<') >= n
+        {
+            emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+            return
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
     while gemma4_step(mut p, emit) {}
 }
 
@@ -446,7 +458,19 @@ priv fn ds41_step(mut p: DeepSeek41StreamParser, emit: (ChannelKind, [u8]) -> ()
 }
 
 pub fn DeepSeek41StreamParser.feed(mut p: DeepSeek41StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if (p.state is .Reasoning || p.state is .Content)
+            && delta.find_byte(0u64, n, '<') >= n
+        {
+            emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+            return
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
     while ds41_step(mut p, emit) {}
 }
 
@@ -523,32 +547,25 @@ pub struct ArgKvStreamParser {
     buf: std.bytes.Bytes
     parse_tools: bool
     lead: bool
-    tools: Vec<ToolDef>
 }
 
-pub fn ArgKvStreamParser.new_glm(opts: DialectParserOpts, tools: [ToolDef]) -> ArgKvStreamParser {
-    let copied: Vec<ToolDef> = []
-    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+pub fn ArgKvStreamParser.new_glm(opts: DialectParserOpts) -> ArgKvStreamParser {
     ArgKvStreamParser {
         tags: glm_tags(),
         state: if opts.start_in_reasoning { .Reasoning } else { .Content },
         buf: std.bytes.Bytes.with_capacity(256u64),
         parse_tools: opts.parse_tools,
         lead: true,
-        tools: copied,
     }
 }
 
-pub fn ArgKvStreamParser.new_hy4(opts: DialectParserOpts, tools: [ToolDef]) -> ArgKvStreamParser {
-    let copied: Vec<ToolDef> = []
-    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+pub fn ArgKvStreamParser.new_hy4(opts: DialectParserOpts) -> ArgKvStreamParser {
     ArgKvStreamParser {
         tags: hy4_tags(opts.hytk_suffix),
         state: if opts.start_in_reasoning { .Reasoning } else { .Content },
         buf: std.bytes.Bytes.with_capacity(256u64),
         parse_tools: opts.parse_tools,
         lead: false,
-        tools: copied,
     }
 }
 
@@ -606,7 +623,7 @@ priv fn parse_one_argkv_call(body: [u8], tags: ArgKvTags, tools: [ToolDef], emit
     emit_canonical_call(fname, args_b.view_of(), emit)
 }
 
-priv fn argkv_step(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+priv fn argkv_step(mut p: ArgKvStreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) -> bool {
     let buf = p.buf.view_of()
     if buf.len() == 0u64 { return false }
     let has_wrapper = !p.tags.calls_open.is_empty()
@@ -686,7 +703,7 @@ priv fn argkv_step(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) ->
                     if cp >= block.len() { break }
                     let ce = std.bytes.find(block, cp + c_open.len(), block.len(), c_close)
                     if ce >= block.len() { break }
-                    parse_one_argkv_call(block[(cp + c_open.len())..ce], p.tags, p.tools, emit)
+                    parse_one_argkv_call(block[(cp + c_open.len())..ce], p.tags, tools, emit)
                     pos = ce + c_close.len()
                 }
                 p.buf.consume(we + wclose.len())
@@ -696,7 +713,7 @@ priv fn argkv_step(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) ->
                 let c_close: [u8] = p.tags.call_close
                 let ce = std.bytes.find(buf, 0u64, buf.len(), c_close)
                 if ce >= buf.len() { return false }
-                parse_one_argkv_call(buf[0u64..ce], p.tags, p.tools, emit)
+                parse_one_argkv_call(buf[0u64..ce], p.tags, tools, emit)
                 p.buf.consume(ce + c_close.len())
                 p.state = .Content
                 true
@@ -705,13 +722,25 @@ priv fn argkv_step(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) ->
     }
 }
 
-pub fn ArgKvStreamParser.feed(mut p: ArgKvStreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
-    while argkv_step(mut p, emit) {}
+pub fn ArgKvStreamParser.feed(mut p: ArgKvStreamParser, delta: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if (p.state is .Reasoning || (p.state is .Content && !p.lead))
+            && delta.find_byte(0u64, n, '<') >= n
+        {
+            emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+            return
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
+    while argkv_step(mut p, tools, emit) {}
 }
 
-pub fn ArgKvStreamParser.finish(mut p: ArgKvStreamParser, emit: (ChannelKind, [u8]) -> ()) {
-    while argkv_step(mut p, emit) {}
+pub fn ArgKvStreamParser.finish(mut p: ArgKvStreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    while argkv_step(mut p, tools, emit) {}
     if p.buf.len() > 0u64 {
         match p.state {
             .Reasoning => emit(.Reasoning, p.buf.view_of())
@@ -904,7 +933,19 @@ priv fn ink_step(mut p: Inkling2StreamParser, emit: (ChannelKind, [u8]) -> ()) -
 }
 
 pub fn Inkling2StreamParser.feed(mut p: Inkling2StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if (p.state is .Reasoning || p.state is .Content)
+            && delta.find_byte(0u64, n, '<') >= n
+        {
+            emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+            return
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
     while ink_step(mut p, emit) {}
 }
 
@@ -940,17 +981,13 @@ pub struct Ernie55StreamParser {
     state: ErnieState
     buf: std.bytes.Bytes
     parse_tools: bool
-    tools: Vec<ToolDef>
 }
 
-pub fn Ernie55StreamParser.new(opts: DialectParserOpts, tools: [ToolDef]) -> Ernie55StreamParser {
-    let copied: Vec<ToolDef> = []
-    for t in tools { copied.push(ToolDef { name: t.name.clone(), description: t.description.clone(), parameters_json: t.parameters_json.clone() }) }
+pub fn Ernie55StreamParser.new(opts: DialectParserOpts) -> Ernie55StreamParser {
     Ernie55StreamParser {
         state: if opts.start_in_reasoning { .Reasoning } else { .Content },
         buf: std.bytes.Bytes.with_capacity(256u64),
         parse_tools: opts.parse_tools,
-        tools: copied,
     }
 }
 
@@ -1022,7 +1059,7 @@ priv fn ernie_parse_block(body: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]
     }
 }
 
-priv fn ernie_step(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) -> bool {
+priv fn ernie_step(mut p: Ernie55StreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) -> bool {
     let th_open: [u8] = b"<ernie:think>"
     let th_close: [u8] = b"</ernie:think>"
     let c_open: [u8] = b"<ernie:tool_call>"
@@ -1060,7 +1097,7 @@ priv fn ernie_step(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) 
         .Call => {
             let ce = std.bytes.find(buf, 0u64, buf.len(), c_close)
             if ce >= buf.len() { return false }
-            ernie_parse_block(buf[0u64..ce], p.tools, emit)
+            ernie_parse_block(buf[0u64..ce], tools, emit)
             p.buf.consume(ce + c_close.len())
             p.state = .Content
             true
@@ -1068,13 +1105,25 @@ priv fn ernie_step(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) 
     }
 }
 
-pub fn Ernie55StreamParser.feed(mut p: Ernie55StreamParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
-    if delta.len() > 0u64 { p.buf.push_bytes(delta) }
-    while ernie_step(mut p, emit) {}
+pub fn Ernie55StreamParser.feed(mut p: Ernie55StreamParser, delta: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    if p.buf.len() == 0u64 {
+        let n = delta.len()
+        if n == 0u64 { return }
+        if (p.state is .Reasoning || p.state is .Content)
+            && delta.find_byte(0u64, n, '<') >= n
+        {
+            emit(if p.state is .Reasoning { .Reasoning } else { .Content }, delta)
+            return
+        }
+        p.buf.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.buf.push_bytes(delta)
+    }
+    while ernie_step(mut p, tools, emit) {}
 }
 
-pub fn Ernie55StreamParser.finish(mut p: Ernie55StreamParser, emit: (ChannelKind, [u8]) -> ()) {
-    while ernie_step(mut p, emit) {}
+pub fn Ernie55StreamParser.finish(mut p: Ernie55StreamParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
+    while ernie_step(mut p, tools, emit) {}
     if p.buf.len() > 0u64 {
         match p.state {
             .Reasoning => emit(.Reasoning, p.buf.view_of())
@@ -1100,55 +1149,55 @@ pub struct DialectParserOpts {
 
 pub enum DialectOutputParser {
     Empty
-    Standard { inner: StreamOutputParser }
-    MuseGlimmer { inner: GlimmerStreamParser }
-    Mistral5 { inner: Mistral5StreamParser }
-    Gemma4 { inner: Gemma4StreamParser }
-    DeepSeek41 { inner: DeepSeek41StreamParser }
-    ArgKv { inner: ArgKvStreamParser }
-    Inkling2 { inner: Inkling2StreamParser }
-    Ernie55 { inner: Ernie55StreamParser }
+    Standard { inner: std.Box<StreamOutputParser> }
+    MuseGlimmer { inner: std.Box<GlimmerStreamParser> }
+    Mistral5 { inner: std.Box<Mistral5StreamParser> }
+    Gemma4 { inner: std.Box<Gemma4StreamParser> }
+    DeepSeek41 { inner: std.Box<DeepSeek41StreamParser> }
+    ArgKv { inner: std.Box<ArgKvStreamParser> }
+    Inkling2 { inner: std.Box<Inkling2StreamParser> }
+    Ernie55 { inner: std.Box<Ernie55StreamParser> }
 }
 
-pub fn DialectOutputParser.new(opts: DialectParserOpts, tools: [ToolDef]) -> DialectOutputParser {
+pub fn DialectOutputParser.new(opts: DialectParserOpts) -> DialectOutputParser {
     match opts.format {
         .MuseGlimmer => .MuseGlimmer {
-            inner: GlimmerStreamParser.new(opts, tools),
+            inner: std.Box.new(GlimmerStreamParser.new(opts)),
         }
         .Mistral5 => .Mistral5 {
-            inner: Mistral5StreamParser.new(opts.by_id),
+            inner: std.Box.new(Mistral5StreamParser.new(opts.by_id)),
         }
         .Gemma4 => .Gemma4 {
-            inner: Gemma4StreamParser.new(opts),
+            inner: std.Box.new(Gemma4StreamParser.new(opts)),
         }
         .DeepSeek41 => .DeepSeek41 {
-            inner: DeepSeek41StreamParser.new(opts),
+            inner: std.Box.new(DeepSeek41StreamParser.new(opts)),
         }
         .Glm5Next => .ArgKv {
-            inner: ArgKvStreamParser.new_glm(opts, tools),
+            inner: std.Box.new(ArgKvStreamParser.new_glm(opts)),
         }
         .Hy4Flash => .ArgKv {
-            inner: ArgKvStreamParser.new_hy4(opts, tools),
+            inner: std.Box.new(ArgKvStreamParser.new_hy4(opts)),
         }
         .Inkling2 => .Inkling2 {
-            inner: Inkling2StreamParser.new(opts.parse_tools),
+            inner: std.Box.new(Inkling2StreamParser.new(opts.parse_tools)),
         }
         .Ernie55 => .Ernie55 {
-            inner: Ernie55StreamParser.new(opts, tools),
+            inner: std.Box.new(Ernie55StreamParser.new(opts)),
         }
         .Qwen => .Standard {
-            inner: StreamOutputParser.new(ParserOpts {
+            inner: std.Box.new(StreamOutputParser.new(ParserOpts {
                 start_in_reasoning: opts.start_in_reasoning,
                 parse_tools: opts.parse_tools,
                 by_id: false,
-            }),
+            })),
         }
         _ => .Standard {
-            inner: StreamOutputParser.new(ParserOpts {
+            inner: std.Box.new(StreamOutputParser.new(ParserOpts {
                 start_in_reasoning: opts.start_in_reasoning,
                 parse_tools: opts.parse_tools,
                 by_id: opts.by_id,
-            }),
+            })),
         }
     }
 }
@@ -1158,43 +1207,43 @@ pub fn DialectOutputParser.seed_forced_opening(mut p: DialectOutputParser, openi
     let cur = std.mem.replace(mut p, .Empty)
     p = match move cur {
         .Empty => .Empty
-        .Standard { inner } => { inner.seed_forced_opening(opening); .Standard { inner } }
-        .MuseGlimmer { inner } => { inner.seed_forced_opening(opening); .MuseGlimmer { inner } }
-        .Mistral5 { inner } => { inner.seed_forced_opening(opening); .Mistral5 { inner } }
-        .Gemma4 { inner } => { inner.seed_forced_opening(opening); .Gemma4 { inner } }
-        .DeepSeek41 { inner } => { inner.seed_forced_opening(opening); .DeepSeek41 { inner } }
-        .ArgKv { inner } => { inner.seed_forced_opening(opening); .ArgKv { inner } }
-        .Inkling2 { inner } => { inner.seed_forced_opening(opening); .Inkling2 { inner } }
-        .Ernie55 { inner } => { inner.seed_forced_opening(opening); .Ernie55 { inner } }
+        .Standard { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .Standard { inner } }
+        .MuseGlimmer { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .Mistral5 { inner } }
+        .Gemma4 { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .ArgKv { inner } }
+        .Inkling2 { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .Inkling2 { inner } }
+        .Ernie55 { inner } => { let sl = inner.view_of_mut(); sl[0u64].seed_forced_opening(opening); .Ernie55 { inner } }
     }
 }
 
-pub fn DialectOutputParser.feed(mut p: DialectOutputParser, delta: [u8], emit: (ChannelKind, [u8]) -> ()) {
+pub fn DialectOutputParser.feed(mut p: DialectOutputParser, delta: [u8], tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
     let cur = std.mem.replace(mut p, .Empty)
     p = match move cur {
         .Empty => .Empty
-        .Standard { inner } => { inner.feed(delta, emit); .Standard { inner } }
-        .MuseGlimmer { inner } => { inner.feed(delta, emit); .MuseGlimmer { inner } }
-        .Mistral5 { inner } => { inner.feed(delta, emit); .Mistral5 { inner } }
-        .Gemma4 { inner } => { inner.feed(delta, emit); .Gemma4 { inner } }
-        .DeepSeek41 { inner } => { inner.feed(delta, emit); .DeepSeek41 { inner } }
-        .ArgKv { inner } => { inner.feed(delta, emit); .ArgKv { inner } }
-        .Inkling2 { inner } => { inner.feed(delta, emit); .Inkling2 { inner } }
-        .Ernie55 { inner } => { inner.feed(delta, emit); .Ernie55 { inner } }
+        .Standard { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, emit); .Standard { inner } }
+        .MuseGlimmer { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, tools, emit); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, emit); .Mistral5 { inner } }
+        .Gemma4 { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, emit); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, emit); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, tools, emit); .ArgKv { inner } }
+        .Inkling2 { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, emit); .Inkling2 { inner } }
+        .Ernie55 { inner } => { let sl = inner.view_of_mut(); sl[0u64].feed(delta, tools, emit); .Ernie55 { inner } }
     }
 }
 
-pub fn DialectOutputParser.finish(mut p: DialectOutputParser, capped: bool, emit: (ChannelKind, [u8]) -> ()) {
+pub fn DialectOutputParser.finish(mut p: DialectOutputParser, capped: bool, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
     let cur = std.mem.replace(mut p, .Empty)
     p = match move cur {
         .Empty => .Empty
-        .Standard { inner } => { inner.finish(emit); .Standard { inner } }
-        .MuseGlimmer { inner } => { inner.finish(emit); .MuseGlimmer { inner } }
-        .Mistral5 { inner } => { inner.finish_capped(capped, emit); .Mistral5 { inner } }
-        .Gemma4 { inner } => { inner.finish(emit); .Gemma4 { inner } }
-        .DeepSeek41 { inner } => { inner.finish(emit); .DeepSeek41 { inner } }
-        .ArgKv { inner } => { inner.finish(emit); .ArgKv { inner } }
-        .Inkling2 { inner } => { inner.finish(emit); .Inkling2 { inner } }
-        .Ernie55 { inner } => { inner.finish(emit); .Ernie55 { inner } }
+        .Standard { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(emit); .Standard { inner } }
+        .MuseGlimmer { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(tools, emit); .MuseGlimmer { inner } }
+        .Mistral5 { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish_capped(capped, emit); .Mistral5 { inner } }
+        .Gemma4 { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(emit); .Gemma4 { inner } }
+        .DeepSeek41 { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(emit); .DeepSeek41 { inner } }
+        .ArgKv { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(tools, emit); .ArgKv { inner } }
+        .Inkling2 { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(emit); .Inkling2 { inner } }
+        .Ernie55 { inner } => { let sl = inner.view_of_mut(); sl[0u64].finish(tools, emit); .Ernie55 { inner } }
     }
 }

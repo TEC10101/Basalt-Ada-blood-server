@@ -534,7 +534,7 @@ priv fn ui_begin_request(mut ui: UiTelemetryState, move info: BeginReqInfo) {
     })
 }
 
-/// Updates `live_req` and the matching monitor record on each verified window (lightweight).
+/// Updates `live_req` and the matching monitor record on each verified window (zero-clone in-place update).
 priv fn ui_note_tokens(
     mut ui: UiTelemetryState,
     req_id: str,
@@ -544,40 +544,32 @@ priv fn ui_note_tokens(
     drafts_offered: u64,
     drafts_accepted: u64,
 ) {
-    if ui.live_req is .Some(lv) && lv.id == req_id {
-        let first = !lv.got_first_token
-        let ft_ns = if first { now_ns } else { lv.first_token_ns }
-        let gen_next = lv.generated + token_count
-        let updated = LiveReqView {
-            id: lv.id.clone(),
-            path: lv.path.clone(),
-            api: lv.api.clone(),
-            model: lv.model.clone(),
-            started_sec: lv.started_sec,
-            started_ns: lv.started_ns,
-            first_token_ns: ft_ns,
-            got_first_token: true,
-            prompt_tokens: lv.prompt_tokens,
-            generated: gen_next,
-            max_tokens: lv.max_tokens,
-            prompt_ms: lv.prompt_ms,
-            prefill_tok_s: lv.prefill_tok_s,
-            draft_len,
-            drafts_offered,
-            drafts_accepted,
-        }
-        let started_ns = lv.started_ns
-        ui.live_req = .Some(move updated)
-        if first {
-            let ttft_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
-            for i in 0u64..ui.monitor.len() {
-                if ui.monitor[i].id == req_id {
-                    ui.monitor[i].state = "generating"
-                    ui.monitor[i].first_token_s = ttft_s
-                    ui.monitor[i].has_first_token = true
-                    break
+    if std.mem.take(mut ui.live_req) is .Some(lv) {
+        if lv.id == req_id {
+            let first = !lv.got_first_token
+            let started_ns = lv.started_ns
+            if first {
+                lv.first_token_ns = now_ns
+                lv.got_first_token = true
+            }
+            lv.generated += token_count
+            lv.draft_len = draft_len
+            lv.drafts_offered = drafts_offered
+            lv.drafts_accepted = drafts_accepted
+            ui.live_req = .Some(move lv)
+            if first {
+                let ttft_s: f64 = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                for i in 0u64..ui.monitor.len() {
+                    if ui.monitor[i].id == req_id {
+                        ui.monitor[i].state = "generating"
+                        ui.monitor[i].first_token_s = ttft_s
+                        ui.monitor[i].has_first_token = true
+                        break
+                    }
                 }
             }
+        } else {
+            ui.live_req = .Some(move lv)
         }
     }
 }
