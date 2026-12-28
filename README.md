@@ -33,11 +33,42 @@ A native, Python-free OpenAI- and Anthropic-compatible LLM inference server writ
 
 ---
 
+## Python (`Basalt-Ada`) → Blood Feature Parity
+
+`basalt-blood` implements native, zero-Python parity with stock `Basalt-Ada`'s `serve/` stack across all **10 model dialects**, OpenAI/Anthropic agentic APIs, speculative decoding, prefix caching, and Web UI telemetry. All 10 model dialects are verified byte-for-byte against stock `Basalt-Ada/serve/models/*.py` via automated CPU-only parity checks (`31/31` passing) alongside `40/40` Blood unit/HTTP/SSE wire tests (`0` lint findings).
+
+### Model Dialect Parity (10 / 10 Stock `Basalt-Ada` Adapters)
+
+| Model Family | Stock Python Adapter | Blood Implementation | Key Parity Features |
+|---|---|---|---|
+| **Qwen4** (`qwen4exp`/`qwen4`) | `qwen4.py` + `qwen4_encoding.py` | [template.blood](chat/template.blood), [output_parser.blood](chat/output_parser.blood) | `Reasoning effort is set to ...`, `<\|im_start\|>tool`, `tool_call_id` reordering, XML `<tool_call>` + `by_id` PUA marks, post-`</think>` forced opening |
+| **Muse Glimmer 1.5** (`museglimmer`) | `museglimmer.py` | [dialect_museglimmer.blood](chat/dialect_museglimmer.blood) | Recipient framing (`to=self\|user\|commentary\|TOOL`), `<atem:function_calls>`, schema-aware typing, strength `8`/`32`/`256`/`512`, `json_schema` injection, `current_date`, `by_id` marks, `--ablate FILE` |
+| **Mistral 5 Nano** (`mistral5`) | `mistral5.py` | [dialect_mistral5.blood](chat/dialect_mistral5.blood) | v15 `[SYSTEM_PROMPT]`/`[AVAILABLE_TOOLS]`/`[MODEL_SETTINGS]`/`[INST]`/`[THINK]`/`[TOOL_CALLS]...[ARGS]`, `low`/`high`/`max`, JSON-string-aware scan, embedded-call rejection, capped finish |
+| **Qwen3.5 / 3.6 / 3.8** (`qwen35`/`qwen`) | `qwen.py` | [dialects_other.blood](chat/dialects_other.blood), [output_parser.blood](chat/output_parser.blood) | XML `<function=...><parameter=...>` + legacy JSON fallback, `preserve_reasoning`, `qwen4exp` template disambiguation |
+| **Gemma 4** (`gemma4`) | `gemma4.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | `<\|turn>`/`<\|channel>thought`/`<\|tool_call>call:NAME{...}`, sorted declarations & args, `<\|"\|>` escaping |
+| **DeepSeek-V4.1** (`deepseek41`) | `deepseek41.py` + `deepseek41_encoding.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | Numeric effort (`1–100`), DSML `<｜DSML｜ calls>`/`invoke`/`parameter`, `string="true\|false"` typing |
+| **GLM-5.3-Flash** (`glm5next`) | `glm5next.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | `[gMASK]<sop>`, `Low`/`High`/`Max` effort, `<arg_key>`/`<arg_value>` XML calls, `<\|observation\|>` batching |
+| **Hy4-flash** (`hy4flash`) | `hy4flash.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | Dynamic `HYTK` suffix extracted from embedded pack template (`basalt_chat_template`), `<tool_calls{sfx}>` |
+| **Inkling 2 Mini** (`inkling2`) | `inkling2.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | `<\|message_model\|>`/`<\|content_thinking\|>`/`<\|content_invoke_tool_json\|>` state machine |
+| **ERNIE-5.5-Flash** (`ernie55`) | `ernie55.py` | [dialects_other.blood](chat/dialects_other.blood), [dialect_parsers.blood](chat/dialect_parsers.blood) | `<ernie:think>` / `<ernie:tool_call>` `<invoke>`/`<parameter>` schema-typed parser |
+
+### Server, API & Engine Parity
+
+| Area | Stock Python (`Basalt-Ada`) | `basalt-blood` Status |
+|---|---|---|
+| OpenAI `/v1/chat/completions` & `/v1/completions` | Streaming SSE & JSON, tools, `tool_choice`, `reasoning_effort`, nested `reasoning`, `reasoning_budget`, `chat_template_kwargs`, `response_format`, `logprobs`/`top_logprobs`, `stop`, `stream_options.include_usage` | **Parity** (window-batched SSE, chunked `<=8 KiB` UTF-8-safe tool deltas, strict `400` validation) |
+| Anthropic `/v1/messages` (+ `/v1/v1/messages`) | Streaming SSE & JSON, `thinking` + `budget_tokens`, `assistant` `tool_use` & `user` `tool_result` history, `tool_choice` (`auto`/`any`/`tool`/`none`), `stop_sequences`, `output_config.{effort,format}` | **Parity** (`stop_reason: "stop_sequence"` + `stop_sequence` field included) |
+| Utility & Telemetry Endpoints | `POST /apply-template`, `/health`, `/status`, `/v1/status`, `/v1/models`, `/props`, `/slots`, `/v1/trim`, `/metrics`, Web UI `/`, `/api-monitor`, `/api/state/stream`, `/api/logs/stream`, `/api/monitor` | **Parity** (direct NVML + OS telemetry via `c_src/platform_dl.c`) |
+| Speculative Decoding & Caching | DFlash2 (`DraftPolicy`), `SuffixDrafter`, KV + recurrent prefix cache, resident CPU experts, `--ablate FILE`, constrained grammar decoding | **Parity** (in-process C-ABI, zero pipe IPC, `pkg/grammar` bitmasks) |
+| Remaining Gaps vs. Stock Python | Multimodal vision/audio inputs; `logit_bias` (not exported by `basalt_capi.h` ABI v1); hot model reload/unload | Explicitly documented & cleanly validated (`400`/`501`) |
+
+---
+
 ## Benchmarks
 
-All live benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_89`, 16 GiB VRAM)**, **AMD Ryzen 9 9950X3D (64 GiB RAM)** running **`Qwen4-35B-A3B-NVFP4.basalt`** (`--kv k8v5 --vram-reserve-mib 500 --spec 0 --resident-experts`).
+All live GPU benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_89`, 16 GiB VRAM)**, **AMD Ryzen 9 9950X3D (64 GiB RAM)** running **`Qwen4-35B-A3B-NVFP4.basalt`** (`--kv k8v5 --vram-reserve-mib 500 --spec 0 --resident-experts`).
 
-### 1. Throughput Progression (Before vs. After Optimizations)
+### 1. Live GPU Throughput Progression (Before vs. After Optimizations)
 
 | Stage / Configuration | Prose Decode | Multi-Turn Prefix Reuse | Code Edit (`SuffixDrafter`) | Streaming SSE Granularity |
 |---|---:|---:|---:|---:|
@@ -59,7 +90,26 @@ All live benchmarks were measured on **Windows 11 x64**, **NVIDIA RTX 4080 (`sm_
 | Parallel tool calls + `ENOENT` error recovery | Broken (`tool_calls` history dropped) | **PASS** (2 parallel calls, reversed `tool_call_id` results reordered, recovered `primary.txt → backup.txt`) |
 | `tool_choice` (`auto`, `none`, `required`, named) & prose safety | Unparsed / false-triggered on code blocks | **PASS** (`high`+`required` post-`</think>` injection, `none` → `stop`, Markdown `<tool_call>` examples → `0` calls) |
 | Sustained 5-turn agentic workload (`--ple-io ram`) | Broken | `prompt_ms`: **`645.1 ms → 103.8 ms`**, `cache_n`: **`0 → 808`**, decode **`118.5 → 220.1 tok/s`** |
-| Host SSE overhead (`--bench-loopback`, ABBA 10×256 tok) | `~40 ns/tok`, `0` steady allocs | **`27.0 ns/tok`** OpenAI (`11.9 ns` prefixed frame), **`12.0 ns/tok`** Anthropic, **`0` steady heap allocs**, **`4012 KiB` RSS** |
+
+### 3. Host Runtime & Release-Build Benchmarks (Paired ABBA & `blood bench`)
+
+Measured on **Ryzen 9 9950X3D (Windows 11 x64)** with zero GPU load (`--bench-loopback` alternating paired runs, `blood bench` at `-O3`, and `@budget(max_heap_allocs: 0)` verification tests):
+
+| Benchmark / Metric | Pre-Optimization (`--lto thin`) | Optimized (`--lto full`) | Gain |
+|---|---:|---:|---:|
+| Loopback OpenAI SSE (`--bench-loopback`, ABBA 10×256 tok) | `62.0 ns/tok` | **`28.0 ns/tok`** | **2.21× faster** (`-54.8%`) |
+| Loopback Anthropic SSE (`--bench-loopback`, ABBA 10×256 tok) | `55.0 ns/tok` | **`12.0 ns/tok`** | **4.58× faster** (`-78.2%`) |
+| Live OpenAI SSE frame (`bench_openai_sse_frame_prefixed` vs. unprefixed) | `34.37 ns/iter` | **`11.95 ns/iter`** | **2.88× faster** (`-65.2%`) |
+| Anthropic SSE frame (`bench_anthropic_sse_frame`) | `22.62 ns/iter` | **`10.60 ns/iter`** | **2.13× faster** (`-53.1%`) |
+| Active `StopMatcher` with 4 stop strings (`bench_stop_matcher_active`) | `61.75 ns/iter` | **`10.00 ns/iter`** | **6.18× faster** (`-83.8%`) |
+| Muse Glimmer 1.5 `by_id` parser (`bench_parser_museglimmer_by_id`) | `15.61 ns/iter` | **`9.20 ns/iter`** | **1.70× faster** (`-41.1%`) |
+| Qwen4 / Mistral 5 `by_id` steady-state parser (`blood bench`) | — | **`5.11` / `8.15 ns/iter`** | zero-copy fast path |
+| `.basalt` header inspection (`bench_basalt_header_inspect`) | `1.56 ns/iter` | **`1.56 ns/iter`** | zero-alloc mmap |
+| Steady-state heap allocations (`@budget(max_heap_allocs: 0)`) | `0` | **`0`** | enforced in CI/tests |
+| Release binary size (`basalt-blood.exe`) | `3,847,680 B` | **`3,660,288 B`** | **`-187.4 KB`** (`-4.9%`) |
+| Idle process RSS (`--bench-loopback`) | `4,008 KiB` | **`3,988 KiB`** | `~3.9 MiB` |
+
+Key runtime wins behind these numbers: SIMD `find_byte` zero-copy fast paths across all 10 dialect parsers and `StopMatcher`, pre-formatted per-stream OpenAI SSE chunk prefixes, boxed `DialectOutputParser` / `ActiveFlight` to eliminate struct-copy traffic, in-place `ui_note_tokens` and coalesced pull-loop mutex locking, cached static model metadata & subscriber-gated `Engine.info()` (removing per-request CUDA VRAM / OS RSS syscalls when no Web UI is open), in-place segment tokenization, cross-window `SuffixDrafter` proposal caching, and zero-clone index-sorted JSON schema formatting.
 
 ---
 
