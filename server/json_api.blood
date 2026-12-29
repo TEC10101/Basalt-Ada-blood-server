@@ -46,6 +46,33 @@ pub fn format_error_json(status_code: str, message: str) -> str {
     b.to_str() ?? "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\"}}"
 }
 
+/// Copies the request object without its bulk members (`messages`, `system`, `tools`), in order. `Cursor.opt_field`
+/// re-validates an object from its start, so every option looked up on the raw body (most of them absent) costs a pass
+/// over the whole conversation. Looked up here, it costs a pass over the options alone.
+priv fn option_fields_only(root: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte('{')
+    let cur = root
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        if f.key_eq("messages") || f.key_eq("system") || f.key_eq("tools") { continue }
+        if out.len() > 1u64 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(f.key_raw)
+        out.push_bytes(b"\":")
+        out.push_bytes(f.value.raw()?)
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn cursor_str_or_empty(c: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    match c {
+        .Some(v) => if v.kind()? is .Null { "" } else { v.as_str()? }
+        .None => ""
+    }
+}
+
 /// Extracts string OR OpenAI/Anthropic array-of-text-parts content from a `std.json.Cursor`.
 priv fn extract_content_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
     match c.kind()? {
@@ -260,9 +287,9 @@ priv fn parse_openai_tools(c: std.json.Cursor) -> Vec<basalt_blood.chat.ToolDef>
     out
 }
 
-priv fn parse_message_tool_calls(item: std.json.Cursor) -> Vec<basalt_blood.chat.HistoryToolCall> fails { std.json.Bad } {
+priv fn parse_message_tool_calls(calls: Option<std.json.Cursor>) -> Vec<basalt_blood.chat.HistoryToolCall> fails { std.json.Bad } {
     let out: Vec<basalt_blood.chat.HistoryToolCall> = []
-    let .Some(tc_arr) = item.opt_field("tool_calls")? else { return out }
+    let .Some(tc_arr) = calls else { return out }
     if !(tc_arr.kind()? is .Array) { return out }
     let cur = tc_arr
     loop {
@@ -517,18 +544,49 @@ priv fn parse_openai_messages_arr(root: std.json.Cursor) -> Vec<basalt_blood.cha
         if !(item.kind()? is .Object) {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "each message must be an object" }
         }
-        let role = item.str_or("role", "user")?
-        let content = match item.opt_field("content")? {
+        // One walk per message: a lookup per key would re-validate a large `content` once for each key after it.
+        let role_c: Option<std.json.Cursor> = .None
+        let content_c: Option<std.json.Cursor> = .None
+        let name_c: Option<std.json.Cursor> = .None
+        let tc_id_c: Option<std.json.Cursor> = .None
+        let reason_content_c: Option<std.json.Cursor> = .None
+        let reason_c: Option<std.json.Cursor> = .None
+        let calls_c: Option<std.json.Cursor> = .None
+        let fcur = item
+        loop {
+            let .Some(f) = fcur.next_field()? else { break }
+            if role_c is .None && f.key_eq("role") {
+                role_c = .Some(f.value)
+            } else if content_c is .None && f.key_eq("content") {
+                content_c = .Some(f.value)
+            } else if name_c is .None && f.key_eq("name") {
+                name_c = .Some(f.value)
+            } else if tc_id_c is .None && f.key_eq("tool_call_id") {
+                tc_id_c = .Some(f.value)
+            } else if reason_content_c is .None && f.key_eq("reasoning_content") {
+                reason_content_c = .Some(f.value)
+            } else if reason_c is .None && f.key_eq("reasoning") {
+                reason_c = .Some(f.value)
+            } else if calls_c is .None && f.key_eq("tool_calls") {
+                calls_c = .Some(f.value)
+            }
+        }
+        let role: str = match role_c {
+            .Some(rc) => if rc.kind()? is .Null { "user" } else { rc.as_str()? }
+            .None => "user"
+        }
+        let content = match content_c {
             .Some(cc) => extract_content_text(cc)?
             .None => ""
         }
-        let name = item.str_or("name", "")?
-        let tc_id = item.str_or("tool_call_id", "")?
-        let reasoning = match item.opt_str("reasoning_content")? {
-            .Some(r) => r
-            .None => item.str_or("reasoning", "")?
+        let name = cursor_str_or_empty(name_c)?
+        let tc_id = cursor_str_or_empty(tc_id_c)?
+        let has_reason_content: bool = match reason_content_c {
+            .Some(rcc) => !(rcc.kind()? is .Null)
+            .None => false
         }
-        let hist_tcs = parse_message_tool_calls(item)?
+        let reasoning = cursor_str_or_empty(if has_reason_content { reason_content_c } else { reason_c })?
+        let hist_tcs = parse_message_tool_calls(calls_c)?
         msgs.push(basalt_blood.chat.ChatMessage {
             role,
             content,
@@ -553,12 +611,14 @@ pub fn render_apply_template_json(
     default_date: str,
 ) -> str fails { ApiError } {
     try {
-        let root = std.json.Cursor.new(body)
-        if !(root.kind()? is .Object) {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
         }
-        let msgs = parse_openai_messages_arr(root)?
-        let raw_tools = parse_openai_tools(root)?
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
+        let msgs = parse_openai_messages_arr(body_root)?
+        let raw_tools = parse_openai_tools(body_root)?
         let choice = parse_tool_choice(root)?
         validate_tool_choice(choice, raw_tools)?
         let active_tools: Vec<basalt_blood.chat.ToolDef> = match choice {
@@ -568,7 +628,7 @@ pub fn render_apply_template_json(
         let rf = parse_response_format(root)?
         let rkw = parse_openai_reasoning_kw(root, chat_format, default_date)?
         let add_gen = root.bool_or("add_generation_prompt", true)?
-        let prompt_buf = std.bytes.Bytes.with_capacity(512u64)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
         let _ = basalt_blood.chat.format_chat_segments(
             msgs,
             basalt_blood.chat.TemplateOptions {
@@ -614,10 +674,12 @@ pub fn parse_openai_chat_ex(
     default_date: str,
 ) -> ParsedRequest fails { ApiError } {
     try {
-        let root = std.json.Cursor.new(body)
-        if !(root.kind()? is .Object) {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
         }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
         if root.opt_i64("n")? is .Some(n_val) {
             if n_val != 1i64 {
                 fail ApiError { status: 400u16, code: "invalid_request_error", message: "n: only 1 choice per request is supported" }
@@ -629,8 +691,8 @@ pub fn parse_openai_chat_ex(
             .Some(so) => if so.kind()? is .Object { so.bool_or("include_usage", false)? && stream } else { false }
             .None => false
         }
-        let msgs = parse_openai_messages_arr(root)?
-        let raw_tools = parse_openai_tools(root)?
+        let msgs = parse_openai_messages_arr(body_root)?
+        let raw_tools = parse_openai_tools(body_root)?
         let choice = parse_tool_choice(root)?
         validate_tool_choice(choice, raw_tools)?
         let active_tools: Vec<basalt_blood.chat.ToolDef> = match choice {
@@ -654,7 +716,7 @@ pub fn parse_openai_chat_ex(
         let parallel_tc = root.bool_or("parallel_tool_calls", true)?
 
         let tools_for_parser = clone_tools(active_tools)
-        let prompt_buf = std.bytes.Bytes.with_capacity(512u64)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
         let segs = basalt_blood.chat.format_chat_segments(
             msgs,
             basalt_blood.chat.TemplateOptions {
@@ -785,20 +847,22 @@ pub fn parse_anthropic_messages_ex(
     default_date: str,
 ) -> ParsedRequest fails { ApiError } {
     try {
-        let root = std.json.Cursor.new(body)
-        if !(root.kind()? is .Object) {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
         }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
         let model = root.str_or("model", default_model)?
         let stream = root.bool_or("stream", false)?
         let msgs: Vec<basalt_blood.chat.ChatMessage> = []
-        if root.opt_field("system")? is .Some(sc) {
+        if body_root.opt_field("system")? is .Some(sc) {
             let sys_txt = extract_content_text(sc)?
             if !sys_txt.is_empty() {
                 msgs.push(basalt_blood.chat.ChatMessage { role: "system", content: sys_txt })
             }
         }
-        let .Some(mc) = root.opt_field("messages")? else {
+        let .Some(mc) = body_root.opt_field("messages")? else {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'messages'" }
         }
         if !(mc.kind()? is .Array) {
@@ -879,7 +943,7 @@ pub fn parse_anthropic_messages_ex(
         if msgs.len() == 0u64 {
             fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must not be empty" }
         }
-        let raw_tools = parse_openai_tools(root)?
+        let raw_tools = parse_openai_tools(body_root)?
         let choice = parse_tool_choice(root)?
         validate_tool_choice(choice, raw_tools)?
         let active_tools: Vec<basalt_blood.chat.ToolDef> = match choice {
@@ -932,7 +996,7 @@ pub fn parse_anthropic_messages_ex(
         let tools_for_parser = clone_tools(active_tools)
         let cur_date: str = if chat_format is .MuseGlimmer { default_date.clone() } else { "" }
 
-        let prompt_buf = std.bytes.Bytes.with_capacity(512u64)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
         let segs = basalt_blood.chat.format_chat_segments(
             msgs,
             basalt_blood.chat.TemplateOptions {
