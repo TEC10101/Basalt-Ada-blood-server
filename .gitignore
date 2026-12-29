@@ -13,3 +13,4 @@
 *.basalt
 /basalt_blood
 /basalt-blood
+__pycache__/

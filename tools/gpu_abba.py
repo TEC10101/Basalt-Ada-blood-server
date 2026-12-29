@@ -27,6 +27,9 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["title",
                   "name": {"type": "string"}, "detail": {"type": "string"}, "minutes": {"type": "integer"}}}}}}
 
 
+sys.stdout.reconfigure(errors="replace")
+
+
 def say(*a):
     line = " ".join(str(x) for x in a)
     print(line, flush=True)

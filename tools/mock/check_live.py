@@ -17,6 +17,14 @@ MODES = {"blocking drafts": {}, "async drafts": {"MOCK_DRAFT_ASYNC": "1"}, "tree
          "window 1": {"MOCK_WINDOW": "1"}, "window 16, noisy": {"MOCK_WINDOW": "16", "MOCK_NOISE": "25"}}
 
 
+def listening():
+    try:
+        socket.create_connection(("127.0.0.1", PORT), 0.2).close()
+        return True
+    except OSError:
+        return False
+
+
 class Server:
     def __init__(self, exe, capi, env):
         self.dir = tempfile.TemporaryDirectory()
@@ -25,17 +33,20 @@ class Server:
         self.log = open(os.path.join(self.dir.name, "log"), "w+")
         self.p = subprocess.Popen([os.path.abspath(exe), "--model", model, "--capi-dll", os.path.abspath(capi), "--port", str(PORT)],
                                   stderr=self.log, env=dict(os.environ, **env))
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", PORT), 0.2).close()
+        for _ in range(200):
+            if listening():
                 return
-            except OSError:
-                time.sleep(0.05)
+            time.sleep(0.05)
         raise SystemExit("the server did not start")
 
     def close(self):
         self.p.terminate()
         self.p.wait()
+        # The next server must not be mistaken for this one while its port is still closing.
+        for _ in range(200):
+            if not listening():
+                break
+            time.sleep(0.05)
         self.log.seek(0)
         bad = self.log.read().count("contract violation")
         self.log.close()
@@ -99,6 +110,8 @@ def main():
     a.add_argument("--base")
     a = a.parse_args()
     bad = 0
+    if listening():
+        raise SystemExit(f"port {PORT} is in use")
     first, total, reads = first_token_ms(a.exe, a.capi)
     print(f"stream: first token {first:.1f} ms, end {total:.1f} ms, {reads} socket reads")
     if first > total / 4:

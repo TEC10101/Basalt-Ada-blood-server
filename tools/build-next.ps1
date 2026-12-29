@@ -25,6 +25,20 @@ $prod = if ($Baseline) { $Baseline } else { Join-Path $repo "basalt-blood$ext" }
 $base = Join-Path $repo "basalt-blood-base$ext"
 $mock = Join-Path ([IO.Path]::GetTempPath()) ("mock_capi" + $(if ($ext) { ".dll" } else { ".so" }))
 
+# Where Blood itself looks: BLOOD_CC, PATH, then the standard LLVM and Visual Studio folders.
+function Find-Clang {
+    if ($env:BLOOD_CC) { return $env:BLOOD_CC }
+    $cmd = Get-Command clang -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }) {
+        foreach ($rel in "LLVM/bin/clang.exe", "Microsoft Visual Studio/*/*/VC/Tools/Llvm/x64/bin/clang.exe") {
+            $hit = Get-Item (Join-Path $root $rel) -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($hit) { return $hit.FullName }
+        }
+    }
+    throw "clang not found: set BLOOD_CC to its path"
+}
+
 function Invoke-Step([string]$Name, [scriptblock]$Body) {
     Write-Host "== $Name"
     & $Body
@@ -38,7 +52,7 @@ try {
     Invoke-Step "lint" { blood lint }
     Invoke-Step "build" { blood build basalt_blood.main --opt 3 --lto full -o $next }
     Invoke-Step "mock engine" {
-        $cc = if ($env:BLOOD_CC) { $env:BLOOD_CC } else { "clang" }
+        $cc = Find-Clang
         [string[]]$pic = if ($ext) { @() } else { @("-fPIC") }
         & $cc -O2 -shared @pic -DBASALT_CAPI_BUILDING -I $CapiInclude (Join-Path $repo "tools/mock/mock_capi.c") -o $mock
     }
