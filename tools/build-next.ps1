@@ -3,7 +3,7 @@
     Builds the staged server (basalt-blood-next.exe) and runs the CPU-only gate against it.
 .DESCRIPTION
     Never touches basalt-blood.exe, basalt_capi.dll, port 8084, or the GPU: the live engine path runs on
-    tools/mock/mock_capi.c, on port 8089. The running basalt-blood.exe is only copied, as the baseline.
+    tools/mock/mock_capi.c, on port 8089. The baseline binary is only copied.
 .EXAMPLE
     .\tools\build-next.ps1
     .\tools\build-next.ps1 -Rounds 20
@@ -11,6 +11,8 @@
 [CmdletBinding()]
 param(
     [string]$CapiInclude = "",
+    # The binary to compare with (default: basalt-blood.exe).
+    [string]$Baseline = "",
     [int]$Rounds = 10
 )
 
@@ -19,7 +21,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (-not $CapiInclude) { $CapiInclude = Join-Path (Split-Path -Parent $repo) "Basalt-Ada-capi/include" }
 $ext = if ($env:OS -eq "Windows_NT") { ".exe" } else { "" }
 $next = Join-Path $repo "basalt-blood-next$ext"
-$prod = Join-Path $repo "basalt-blood$ext"
+$prod = if ($Baseline) { $Baseline } else { Join-Path $repo "basalt-blood$ext" }
 $base = Join-Path $repo "basalt-blood-base$ext"
 $mock = Join-Path ([IO.Path]::GetTempPath()) ("mock_capi" + $(if ($ext) { ".dll" } else { ".so" }))
 
