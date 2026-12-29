@@ -179,6 +179,7 @@ pub fn main() -> u8 {
                         defer { let _ = try sigs.close() }
                         let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
                         defer http.ServerHandle.release(move handle)
+                        rt.attach_wake(handle.share())
                         let rss_kib = basalt_blood.ffi.query_process_rss_bytes() / 1024u64
                         let banner = "basalt-blood (sim) listening on http://$bind_label:${srv.port()} (rss=${rss_kib} KiB)"
                         rt.log_info("srv", banner)
@@ -252,6 +253,7 @@ pub fn main() -> u8 {
                     defer { let _ = try sigs.close() }
                     let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
                     defer http.ServerHandle.release(move handle)
+                    rt.attach_wake(handle.share())
                     let banner = "basalt-blood listening on http://$bind_label:${srv.port()} model=${info.model_id} arch=${info.arch} spec_win=${info.max_window} vram=${info.vram_used_mib}/${info.vram_total_mib} MiB rss=${info.ram_used_mib} MiB"
                     rt.log_info("eng", "loaded ${info.model_id} (${info.arch}, ctx=${info.context_length}, spec_win=${info.max_window}, vram=${info.vram_used_mib}/${info.vram_total_mib} MiB)")
                     rt.log_info("srv", banner)

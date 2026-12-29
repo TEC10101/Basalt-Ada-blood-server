@@ -156,6 +156,7 @@ priv struct ServerState {
     req_to_flight: std.SecureMap<u64, u64>
     m: ServerMetrics
     ui: UiTelemetryState
+    wake: Option<http.ServerHandle>
 }
 
 /// Thread-safe, atomic-RC shared server runtime connecting `BasaltExchangeShared` and `BasaltTicker`.
@@ -184,6 +185,7 @@ pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, 
         req_to_flight: req_map,
         m: init_metrics(),
         ui: init_ui_telemetry(now_sec),
+        wake: .None,
     }
     ServerRuntime {
         inner: std.sync.Shared.new_mutex(move st),
@@ -199,8 +201,39 @@ pub fn ServerRuntime.share(rt: ServerRuntime) -> ServerRuntime {
 pub fn ServerRuntime.release(move rt: ServerRuntime) {
     let ServerRuntime { inner } = move rt
     std.sync.Shared.release_mutex_with(move inner) { move st =>
-        close_metrics(move st.m)
+        let ServerState { m, wake, .. } = move st
+        close_metrics(move m)
+        match move wake {
+            .Some(h) => http.ServerHandle.release(move h)
+            .None => ()
+        }
     }
+}
+
+/// Gives streaming pulls the running server's wake handle, so they can hand each chunk to the socket (`yield_pull`).
+/// Without one (`http.TestServer`), pulls run back to back.
+pub fn ServerRuntime.attach_wake(rt: ServerRuntime, move handle: http.ServerHandle) {
+    let old = std.sync.Shared.with_mutex(rt.inner) { mut st => std.mem.replace(mut st.wake, .Some(move handle)) }
+    match move old {
+        .Some(h) => http.ServerHandle.release(move h)
+        .None => ()
+    }
+}
+
+/// Ends this pull with its chunk on its way to the client. `pkg/http` calls `pull` up to 1,024 times (or until 64 KiB are
+/// buffered) before the first response bytes reach the socket, and 64 times per reactor turn after that, so `.More` would
+/// hold a reply's first tokens until hundreds of windows had run, with every other request waiting behind them. `.Wait`
+/// flushes and yields; the wake brings the reactor straight back instead of at its next tick.
+priv fn yield_pull(rt: ServerRuntime) -> http.PullStep {
+    let live = std.sync.Shared.with_mutex(rt.inner) { st =>
+        if st.wake is .Some(h) {
+            h.wake()
+            true
+        } else {
+            false
+        }
+    }
+    if live { .Wait } else { .More }
 }
 
 /// Appends an informational line to the server's in-memory log ring (shown in Console Logs & footer ticker).
@@ -1712,6 +1745,31 @@ priv fn handle_exchange_pull(
             }
             .OpenAiCompletion => ()
         }
+        fl_box.set(ActiveFlight {
+            request_id,
+            engine_handle,
+            sent_header,
+            started_ns,
+            first_token_ns,
+            got_first_token,
+            prompt_tokens_est,
+            emit,
+            tools,
+            parser,
+            stop_matcher,
+            want_logprobs,
+            lp_buf,
+            mon_output,
+            mon_reasoning,
+            mon_tools,
+            pending_sse,
+            pending_sse_pos,
+            pending_done,
+        })
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            st.flights.insert(fid, move fl_box)
+        }
+        return yield_pull(rt)
     }
 
     // Drain any staged large SSE frames first (strictly bounded below pkg/http's outbound queue cap).
@@ -1745,7 +1803,7 @@ priv fn handle_exchange_pull(
         std.sync.Shared.with_mutex(rt.inner) { mut st =>
             st.flights.insert(fid, move fl_box)
         }
-        return .More
+        return yield_pull(rt)
     }
 
     if pending_done {
@@ -1880,7 +1938,7 @@ priv fn handle_exchange_pull(
                         fl_box.set(move updated)
                         st.flights.insert(fid, move fl_box)
                     }
-                    return .More
+                    return yield_pull(rt)
                 }
                 std.sync.Shared.with_mutex(rt.inner) { mut st =>
                     if observe_ttft {
@@ -2121,7 +2179,7 @@ priv fn handle_exchange_pull(
                     std.sync.Shared.with_mutex(rt.inner) { mut st =>
                         st.flights.insert(fid, move fl_box)
                     }
-                    return .More
+                    return yield_pull(rt)
                 }
                 return .Done
             }
