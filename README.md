@@ -62,7 +62,7 @@ A native, Python-free OpenAI- and Anthropic-compatible LLM inference server writ
 | Anthropic `/v1/messages` (+ `/v1/v1/messages`) | Streaming SSE & JSON, `thinking` + `budget_tokens`, `assistant` `tool_use` & `user` `tool_result` history, `tool_choice` (`auto`/`any`/`tool`/`none`), `stop_sequences`, `output_config.{effort,format}` | **Parity** (`stop_reason: "stop_sequence"` + `stop_sequence` field included) |
 | Utility & Telemetry Endpoints | `POST /apply-template`, `/health`, `/status`, `/v1/status`, `/v1/models`, `/props`, `/slots`, `/v1/trim`, `/metrics`, Web UI `/`, `/api-monitor`, `/api/state/stream`, `/api/logs/stream`, `/api/monitor` | **Parity** (direct NVML + OS telemetry via `c_src/platform_dl.c`) |
 | Speculative Decoding & Caching | DFlash2 (`DraftPolicy`), `SuffixDrafter`, KV + recurrent prefix cache, resident CPU experts, `--ablate FILE`, constrained grammar decoding | **Parity** (in-process C-ABI, zero pipe IPC, `pkg/grammar` bitmasks) |
-| Concurrent Requests | One conversation at a time, or `--max-running N` slots | One at a time: up to 64 more wait in line, first come first served, and get a `: queued` comment (streams) or a newline (whole replies) every 5 s. `/status` reports `queued` |
+| Concurrent Requests | One conversation at a time, or `--max-running N` slots | One at a time, or `--max-running N` (1 to 8) that share weight reads in batched windows; up to 64 more wait in line, first come first served, and get a `: queued` comment (streams) or a newline (whole replies) every 5 s. `/status` reports `queued` |
 | Remaining Gaps vs. Stock Python | Multimodal vision/audio inputs; `logit_bias` (not exported by `basalt_capi.h` ABI v1); hot model reload/unload | Explicitly documented & cleanly validated (`400`/`501`) |
 
 ---

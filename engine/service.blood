@@ -67,6 +67,8 @@ pub struct ModelInfo {
     pub uses_control_marks: bool = false
     pub hytk_suffix: str = ""
     pub supports_logprobs: bool = false
+    /// Replies that can run at once.
+    pub seats: u32 = 1u32
 }
 
 @derive(Copy)

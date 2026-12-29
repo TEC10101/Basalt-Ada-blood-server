@@ -121,6 +121,24 @@ priv struct ReadyBody {
     pos: u64
 }
 
+/// A whole reply made step by step inside `pull`, so other replies go on beside it.
+priv struct WholeJob {
+    fid: u64
+    request_id: u64
+    handle: u64
+    created: u64
+    label: WholeLabel
+    run: WholeRun
+}
+
+/// What the telemetry calls a whole reply.
+priv struct WholeLabel {
+    id_str: str
+    path: str
+    api: str
+    model: str
+}
+
 priv enum WaitingWork {
     /// A stream: its flight waits in `ServerState.flights` with no engine handle.
     Stream { gen: basalt_blood.engine.GenRequest }
@@ -135,7 +153,7 @@ priv enum WaitStep {
     Hold
     /// The stream has the engine now, or failed to start.
     Started { handle: u64, start_ns: u64, error: Option<str> }
-    /// Its whole answer is in `bodies`.
+    /// It is in `jobs` now, or its answer is in `bodies`.
     Answered
 }
 
@@ -185,6 +203,7 @@ priv struct CachedModelMeta {
     chat_format: basalt_blood.chat.ChatFormat
     uses_control_marks: bool
     hytk_suffix: str
+    seats: u32
 }
 
 priv struct ServerState {
@@ -197,6 +216,7 @@ priv struct ServerState {
     waiting: Vec<WaitingRequest>
     /// Whole answers of requests that waited, on their way out piece by piece.
     bodies: Vec<ReadyBody>
+    jobs: Vec<WholeJob>
     m: ServerMetrics
     ui: UiTelemetryState
     wake: Option<http.ServerHandle>
@@ -228,6 +248,7 @@ pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, 
         req_to_flight: req_map,
         waiting: [],
         bodies: [],
+        jobs: [],
         m: init_metrics(),
         ui: init_ui_telemetry(now_sec),
         wake: .None,
@@ -877,11 +898,217 @@ priv struct NonStreamOutcome {
     tool_calls: Vec<MonitorToolCall>
 }
 
+/// A reply sent whole, while it is being made.
+priv struct WholeRun {
+    parsed: ParsedRequest
+    t_start: u64
+    failed: Option<str>
+    parser: basalt_blood.chat.DialectOutputParser
+    stop_matcher: basalt_blood.chat.StopMatcher
+    lp_buf: std.bytes.Bytes
+    reasoning_buf: std.bytes.Bytes
+    content_buf: std.bytes.Bytes
+    tools_json: Vec<str>
+    prompt_toks: u32
+    reused_toks: u32
+    comp_toks: u32
+    prompt_ms: f64
+    decode_ms: f64
+    exp_hits: i64
+    exp_lookups: i64
+    exp_offloaded: i64
+    exp_files: i64
+    dr_offered: u64
+    dr_accepted: u64
+    dr_windows: u64
+    finish_reason: str
+    got_first: bool
+    first_ns: u64
+    cancelled_for_stop: bool
+}
+
+priv fn WholeRun.new(move parsed: ParsedRequest, uses_control_marks: bool, t_start: u64) -> WholeRun {
+    let parser = basalt_blood.chat.DialectOutputParser.new(
+        basalt_blood.chat.DialectParserOpts {
+            format: parsed.chat_format,
+            start_in_reasoning: parsed.start_in_reasoning,
+            parse_tools: parsed.parse_tools,
+            by_id: uses_control_marks,
+            json_answer: parsed.json_answer,
+            hytk_suffix: parsed.hytk_suffix.clone(),
+        },
+    )
+    if !parsed.forced_opening.is_empty() {
+        parser.seed_forced_opening(parsed.forced_opening)
+    }
+    let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
+    let want_lp = parsed.top_logprobs >= 0i32
+    let lp_buf = if want_lp { std.bytes.Bytes.with_capacity(512u64) } else { std.bytes.Bytes.new() }
+    let reasoning_buf = std.bytes.Bytes.with_capacity(256u64)
+    let content_buf = std.bytes.Bytes.with_capacity(256u64)
+    let tools_json: Vec<str> = []
+    let prompt_toks: u32 = 0u32
+    let reused_toks: u32 = 0u32
+    let comp_toks: u32 = 0u32
+    let prompt_ms: f64 = 0.0
+    let decode_ms: f64 = 0.0
+    let exp_hits: i64 = 0i64
+    let exp_lookups: i64 = 0i64
+    let exp_offloaded: i64 = 0i64
+    let exp_files: i64 = 0i64
+    let dr_offered: u64 = 0u64
+    let dr_accepted: u64 = 0u64
+    let dr_windows: u64 = 0u64
+    let finish_reason: str = "stop"
+    let got_first = false
+    let first_ns: u64 = 0u64
+    let cancelled_for_stop = false
+    WholeRun {
+        parsed,
+        t_start,
+        failed: .None,
+        parser,
+        stop_matcher,
+        lp_buf,
+        reasoning_buf,
+        content_buf,
+        tools_json,
+        prompt_toks,
+        reused_toks,
+        comp_toks,
+        prompt_ms,
+        decode_ms,
+        exp_hits,
+        exp_lookups,
+        exp_offloaded,
+        exp_files,
+        dr_offered,
+        dr_accepted,
+        dr_windows,
+        finish_reason,
+        got_first,
+        first_ns,
+        cancelled_for_stop,
+    }
+}
+
+/// Takes in one engine step. `true`: the reply is over.
+priv fn WholeRun.take(
+    move run: WholeRun,
+    eng_h: u64,
+    move ev: basalt_blood.engine.StepEvent,
+    ttft: metrics.Histogram,
+) -> (WholeRun, bool) needs { basalt_blood.engine.Engine } {
+    let WholeRun { parsed, t_start, failed, parser, stop_matcher, lp_buf, reasoning_buf, content_buf, tools_json, prompt_toks, reused_toks, comp_toks, prompt_ms, decode_ms, exp_hits, exp_lookups, exp_offloaded, exp_files, dr_offered, dr_accepted, dr_windows, finish_reason, got_first, first_ns, cancelled_for_stop } = move run
+    let over = false
+    match move ev {
+        .Prefill { .. } => ()
+        .Token { text, logprobs_json, .. } => {
+            if !got_first {
+                got_first = true
+                first_ns = std.perf.now_ns()
+                let dt_s: f64 = (first_ns - t_start).to_f64() / 1_000_000_000.0
+                ttft.observe(dt_s)
+            }
+            if parsed.top_logprobs >= 0i32 && !logprobs_json.is_empty() {
+                if lp_buf.len() > 0u64 { lp_buf.push_byte(',') }
+                lp_buf.push_str(logprobs_json)
+            }
+            if parsed.kind is .OpenAiCompletion {
+                let hit = stop_matcher.push(text) { sl => content_buf.push_bytes(sl) }
+                if hit && !cancelled_for_stop {
+                    cancelled_for_stop = true
+                    basalt_blood.engine.Engine.cancel(eng_h)
+                }
+            } else {
+                let hit_any = false
+                parser.feed(text, parsed.tools) { ch, sl =>
+                    match ch {
+                        .Reasoning => reasoning_buf.push_bytes(sl)
+                        .Content => {
+                            let hit = stop_matcher.push(sl) { s2 => content_buf.push_bytes(s2) }
+                            if hit { hit_any = true }
+                        }
+                        .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                            tools_json.push(std.text.from_utf8_lossy(sl))
+                        }
+                    }
+                }
+                if hit_any && !cancelled_for_stop {
+                    cancelled_for_stop = true
+                    basalt_blood.engine.Engine.cancel(eng_h)
+                }
+            }
+        }
+        .Done {
+            finish_reason: fr,
+            prompt_tokens,
+            completion_tokens,
+            prompt_ms: pms,
+            decode_ms: dms,
+            reused_tokens,
+            expert_hits,
+            expert_lookups,
+            expert_offloaded,
+            expert_file_reads,
+            drafts_offered,
+            drafts_accepted,
+            draft_windows,
+        } => {
+            finish_reason = fr
+            prompt_toks = prompt_tokens
+            reused_toks = reused_tokens
+            comp_toks = completion_tokens
+            prompt_ms = pms
+            decode_ms = dms
+            exp_hits = expert_hits
+            exp_lookups = expert_lookups
+            exp_offloaded = expert_offloaded
+            exp_files = expert_file_reads
+            dr_offered = drafts_offered
+            dr_accepted = drafts_accepted
+            dr_windows = draft_windows
+            over = true
+        }
+        .Failed { message } => {
+            failed = .Some(message)
+            over = true
+        }
+    }
+    (WholeRun {
+        parsed,
+        t_start,
+        failed,
+        parser,
+        stop_matcher,
+        lp_buf,
+        reasoning_buf,
+        content_buf,
+        tools_json,
+        prompt_toks,
+        reused_toks,
+        comp_toks,
+        prompt_ms,
+        decode_ms,
+        exp_hits,
+        exp_lookups,
+        exp_offloaded,
+        exp_files,
+        dr_offered,
+        dr_accepted,
+        dr_windows,
+        finish_reason,
+        got_first,
+        first_ns,
+        cancelled_for_stop,
+    }, over)
+}
+
 /// Runs a complete non-streaming generation and formats OpenAI or Anthropic JSON.
 priv fn run_non_streaming(
     started: Result<u64, basalt_blood.engine.EngineError>,
     t_start: u64,
-    parsed: ParsedRequest,
+    move parsed: ParsedRequest,
     req_id_str: str,
     req_id_num: u64,
     created: u64,
@@ -919,137 +1146,48 @@ priv fn run_non_streaming(
         }
     }
     defer basalt_blood.engine.Engine.release(eng_h)
-
-    let parser = basalt_blood.chat.DialectOutputParser.new(
-        basalt_blood.chat.DialectParserOpts {
-            format: parsed.chat_format,
-            start_in_reasoning: parsed.start_in_reasoning,
-            parse_tools: parsed.parse_tools,
-            by_id: uses_control_marks,
-            json_answer: parsed.json_answer,
-            hytk_suffix: parsed.hytk_suffix.clone(),
-        },
-    )
-    if !parsed.forced_opening.is_empty() {
-        parser.seed_forced_opening(parsed.forced_opening)
+    let run = WholeRun.new(move parsed, uses_control_marks, t_start)
+    let over = false
+    while !over {
+        let (next, ended) = run.take(eng_h, basalt_blood.engine.Engine.next_step(eng_h), m.ttft_seconds)
+        run = next
+        over = ended
     }
-    let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
-    let want_lp = parsed.top_logprobs >= 0i32
-    let lp_buf = if want_lp { std.bytes.Bytes.with_capacity(512u64) } else { std.bytes.Bytes.new() }
-    let reasoning_buf = std.bytes.Bytes.with_capacity(256u64)
-    let content_buf = std.bytes.Bytes.with_capacity(256u64)
-    let tools_json: Vec<str> = []
-    let prompt_toks: u32 = 0u32
-    let reused_toks: u32 = 0u32
-    let comp_toks: u32 = 0u32
-    let prompt_ms: f64 = 0.0
-    let decode_ms: f64 = 0.0
-    let exp_hits: i64 = 0i64
-    let exp_lookups: i64 = 0i64
-    let exp_offloaded: i64 = 0i64
-    let exp_files: i64 = 0i64
-    let dr_offered: u64 = 0u64
-    let dr_accepted: u64 = 0u64
-    let dr_windows: u64 = 0u64
-    let finish_reason: str = "stop"
-    let got_first = false
-    let first_ns: u64 = 0u64
-    let cancelled_for_stop = false
+    run.answer(m, req_id_str, req_id_num, created)
+}
 
-    loop {
-        match basalt_blood.engine.Engine.next_step(eng_h) {
-            .Prefill { .. } => ()
-            .Token { text, logprobs_json, .. } => {
-                if !got_first {
-                    got_first = true
-                    first_ns = std.perf.now_ns()
-                    let dt_s: f64 = (first_ns - t_start).to_f64() / 1_000_000_000.0
-                    m.ttft_seconds.observe(dt_s)
-                }
-                if want_lp && !logprobs_json.is_empty() {
-                    if lp_buf.len() > 0u64 { lp_buf.push_byte(',') }
-                    lp_buf.push_str(logprobs_json)
-                }
-                if parsed.kind is .OpenAiCompletion {
-                    let hit = stop_matcher.push(text) { sl => content_buf.push_bytes(sl) }
-                    if hit && !cancelled_for_stop {
-                        cancelled_for_stop = true
-                        basalt_blood.engine.Engine.cancel(eng_h)
-                    }
-                } else {
-                    let hit_any = false
-                    parser.feed(text, parsed.tools) { ch, sl =>
-                        match ch {
-                            .Reasoning => reasoning_buf.push_bytes(sl)
-                            .Content => {
-                                let hit = stop_matcher.push(sl) { s2 => content_buf.push_bytes(s2) }
-                                if hit { hit_any = true }
-                            }
-                            .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
-                                tools_json.push(std.text.from_utf8_lossy(sl))
-                            }
-                        }
-                    }
-                    if hit_any && !cancelled_for_stop {
-                        cancelled_for_stop = true
-                        basalt_blood.engine.Engine.cancel(eng_h)
-                    }
-                }
-            }
-            .Done {
-                finish_reason: fr,
-                prompt_tokens,
-                completion_tokens,
-                prompt_ms: pms,
-                decode_ms: dms,
-                reused_tokens,
-                expert_hits,
-                expert_lookups,
-                expert_offloaded,
-                expert_file_reads,
-                drafts_offered,
-                drafts_accepted,
-                draft_windows,
-            } => {
-                finish_reason = fr
-                prompt_toks = prompt_tokens
-                reused_toks = reused_tokens
-                comp_toks = completion_tokens
-                prompt_ms = pms
-                decode_ms = dms
-                exp_hits = expert_hits
-                exp_lookups = expert_lookups
-                exp_offloaded = expert_offloaded
-                exp_files = expert_file_reads
-                dr_offered = drafts_offered
-                dr_accepted = drafts_accepted
-                dr_windows = draft_windows
-                break
-            }
-            .Failed { message } => {
-                let body = format_error_json("engine_error", message)
-                return NonStreamOutcome {
-                    resp: json_response(500u16, body.clone()),
-                    http_status: 500u16,
-                    finish_reason: "error",
-                    error_msg: message,
-                    prompt_tokens: prompt_toks,
-                    completion_tokens: comp_toks,
-                    prompt_ms,
-                    decode_ms,
-                    started_ns: t_start,
-                    first_token_ns: first_ns,
-                    got_first_token: got_first,
-                    expert_hits: 0i64,
-                    expert_lookups: 0i64,
-                    expert_offloaded: 0i64,
-                    expert_file_reads: 0i64,
-                    output_text: std.text.from_utf8_lossy(content_buf.view_of()),
-                    reasoning_text: std.text.from_utf8_lossy(reasoning_buf.view_of()),
-                    response_json: body,
-                    tool_calls: [],
-                }
-            }
+/// The finished reply as OpenAI or Anthropic JSON.
+priv fn WholeRun.answer(
+    move run: WholeRun,
+    m: ServerMetrics,
+    req_id_str: str,
+    req_id_num: u64,
+    created: u64,
+) -> NonStreamOutcome {
+    let WholeRun { parsed, t_start, failed, parser, stop_matcher, lp_buf, reasoning_buf, content_buf, tools_json, prompt_toks, reused_toks, comp_toks, prompt_ms, decode_ms, exp_hits, exp_lookups, exp_offloaded, exp_files, dr_offered, dr_accepted, dr_windows, finish_reason, got_first, first_ns, .. } = move run
+    let want_lp = parsed.top_logprobs >= 0i32
+    if failed is .Some(message) {
+        let body = format_error_json("engine_error", message)
+        return NonStreamOutcome {
+            resp: json_response(500u16, body.clone()),
+            http_status: 500u16,
+            finish_reason: "error",
+            error_msg: message,
+            prompt_tokens: prompt_toks,
+            completion_tokens: comp_toks,
+            prompt_ms,
+            decode_ms,
+            started_ns: t_start,
+            first_token_ns: first_ns,
+            got_first_token: got_first,
+            expert_hits: 0i64,
+            expert_lookups: 0i64,
+            expert_offloaded: 0i64,
+            expert_file_reads: 0i64,
+            output_text: std.text.from_utf8_lossy(content_buf.view_of()),
+            reasoning_text: std.text.from_utf8_lossy(reasoning_buf.view_of()),
+            response_json: body,
+            tool_calls: [],
         }
     }
     if !(parsed.kind is .OpenAiCompletion) {
@@ -1310,6 +1448,7 @@ priv fn get_cached_model_meta(rt: ServerRuntime) -> CachedModelMeta needs { basa
                 chat_format: cm.chat_format,
                 uses_control_marks: cm.uses_control_marks,
                 hytk_suffix: cm.hytk_suffix.clone(),
+                seats: cm.seats,
             })
             .None => .None
         }
@@ -1321,6 +1460,7 @@ priv fn get_cached_model_meta(rt: ServerRuntime) -> CachedModelMeta needs { basa
         chat_format: basalt_blood.chat.detect_model_chat_format(info.arch, info.chat_format),
         uses_control_marks: info.uses_control_marks,
         hytk_suffix: info.hytk_suffix,
+        seats: info.seats,
     }
     std.sync.Shared.with_mutex(rt.inner) { mut st =>
         st.cached_meta = .Some(CachedModelMeta {
@@ -1328,6 +1468,7 @@ priv fn get_cached_model_meta(rt: ServerRuntime) -> CachedModelMeta needs { basa
             chat_format: cm.chat_format,
             uses_control_marks: cm.uses_control_marks,
             hytk_suffix: cm.hytk_suffix.clone(),
+            seats: cm.seats,
         })
     }
     cm
@@ -1344,6 +1485,12 @@ priv fn ensure_initial_hw_sample(rt: ServerRuntime) needs { HwTelemetry } {
             }
         }
     }
+}
+
+priv fn json_head() -> http.ResponseHead {
+    let head = http.ResponseHead.ok()
+    let _: () = head.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
+    head
 }
 
 priv fn start_error_status(kind: basalt_blood.engine.EngineErrorKind) -> u16 {
@@ -1390,18 +1537,31 @@ priv fn answer_whole(
     rt: ServerRuntime,
     started: Result<u64, basalt_blood.engine.EngineError>,
     start_ns: u64,
-    parsed: ParsedRequest,
+    move parsed: ParsedRequest,
     id: u64,
     created: u64,
     uses_control_marks: bool,
     move begin: BeginReqInfo,
 ) -> http.Response needs { basalt_blood.engine.Engine, http.SseHub, std.sys.Clock } {
-    let id_str = begin.req_id.clone()
-    let path = begin.path.clone()
-    let api = begin.api.clone()
-    let model = begin.model.clone()
-    let m = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-        ui_begin_request(mut st.ui, move begin)
+    let label = begin_whole(rt, move begin)
+    let m = share_metrics(rt)
+    let outcome = run_non_streaming(started, start_ns, move parsed, label.id_str, id, created, uses_control_marks, move m)
+    end_whole(rt, move outcome, move label)
+}
+
+priv fn begin_whole(rt: ServerRuntime, move begin: BeginReqInfo) -> WholeLabel {
+    let label = WholeLabel {
+        id_str: begin.req_id.clone(),
+        path: begin.path.clone(),
+        api: begin.api.clone(),
+        model: begin.model.clone(),
+    }
+    std.sync.Shared.with_mutex(rt.inner) { mut st => ui_begin_request(mut st.ui, move begin) }
+    label
+}
+
+priv fn share_metrics(rt: ServerRuntime) -> ServerMetrics {
+    std.sync.Shared.with_mutex(rt.inner) { st =>
         ServerMetrics {
             registry: st.m.registry.share(),
             requests_total: st.m.requests_total.share(),
@@ -1411,7 +1571,15 @@ priv fn answer_whole(
             ttft_seconds: st.m.ttft_seconds.share(),
         }
     }
-    let outcome = run_non_streaming(started, start_ns, parsed, id_str.clone(), id, created, uses_control_marks, move m)
+}
+
+/// Books a finished whole reply and hands its response back.
+priv fn end_whole(
+    rt: ServerRuntime,
+    move outcome: NonStreamOutcome,
+    move label: WholeLabel,
+) -> http.Response needs { basalt_blood.engine.Engine, http.SseHub, std.sys.Clock } {
+    let WholeLabel { id_str, path, api, model } = move label
     let end_ms = unix_now_ms()
     let end_ns = std.perf.now_ns()
     let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
@@ -1452,6 +1620,60 @@ priv fn answer_whole(
     outcome.resp
 }
 
+/// Starts a whole reply that is made in `pull`.
+priv fn push_job(
+    rt: ServerRuntime,
+    fid: u64,
+    request_id: u64,
+    handle: u64,
+    start_ns: u64,
+    move work: (ParsedRequest, u64, bool),
+    move begin: BeginReqInfo,
+) {
+    let (parsed, created, uses_control_marks) = move work
+    let label = begin_whole(rt, move begin)
+    let run = WholeRun.new(move parsed, uses_control_marks, start_ns)
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        st.jobs.push(WholeJob { fid, request_id, handle, created, label: move label, run: move run })
+    }
+}
+
+/// One engine step of the whole reply `fid`, if it is one. `true`: more to do.
+priv fn step_job(rt: ServerRuntime, fid: u64) -> bool needs { basalt_blood.engine.Engine, http.SseHub, std.sys.Clock } {
+    let taken: Option<WholeJob> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        for i in 0u64..st.jobs.len() {
+            if st.jobs[i].fid == fid { return st.jobs.try_remove(i) }
+        }
+        .None
+    }
+    let .Some(found) = move taken else { return false }
+    let job = move found
+    let m = share_metrics(rt)
+    defer close_metrics(move m)
+    let WholeJob { request_id, handle, created, label, run, .. } = move job
+    let (next, over) = run.take(handle, basalt_blood.engine.Engine.next_step(handle), m.ttft_seconds)
+    run = next
+    if !over {
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            st.jobs.push(WholeJob { fid, request_id, handle, created, label: move label, run: move run })
+        }
+        return true
+    }
+    basalt_blood.engine.Engine.release(handle)
+    let outcome = run.answer(m, label.id_str, fid, created)
+    let resp = end_whole(rt, move outcome, move label)
+    push_body(rt, fid, request_id, resp)
+    wake_waiting(rt)
+    false
+}
+
+priv fn push_body(rt: ServerRuntime, fid: u64, request_id: u64, resp: http.Response) {
+    let data = resp.body.as_bytes().to_vec()
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        st.bodies.push(ReadyBody { fid, request_id, data: move data, pos: 0u64 })
+    }
+}
+
 /// One turn of a request that waits: starts it when it is first in line and the engine is free.
 priv fn step_waiting(
     rt: ServerRuntime,
@@ -1483,18 +1705,28 @@ priv fn step_waiting(
         .Whole { parsed, .. } => parsed.gen
     }
     let started: Result<u64, basalt_blood.engine.EngineError> = try basalt_blood.engine.Engine.start(gen)
+    if started is .Err(e) && e.kind == basalt_blood.engine.EngineErrorKind.Busy {
+        // Free, but not of its memory: first in line again.
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            let line: Vec<WaitingRequest> = [move w]
+            while st.waiting.try_remove(0u64) is .Some(next) { line.push(move next) }
+            st.waiting = move line
+        }
+        return .Hold
+    }
     let WaitingRequest { begin, work, request_id, .. } = move w
     begin.now_ns = now_ns
     begin.now_ms = unix_now_ms()
     std.sync.Shared.with_mutex(rt.inner) { mut st => st.ui.queued = st.waiting.len() }
     match work {
         .Whole { parsed, created, uses_control_marks } => {
+            if started is .Ok(h) {
+                push_job(rt, fid, request_id, h, now_ns, (parsed, created, uses_control_marks), move begin)
+                return .Answered
+            }
             // The status line is out already: an error can only be told in the body.
             let resp = answer_whole(rt, started, now_ns, parsed, fid, created, uses_control_marks, move begin)
-            let data = resp.body.as_bytes().to_vec()
-            std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                st.bodies.push(ReadyBody { fid, request_id, data: move data, pos: 0u64 })
-            }
+            push_body(rt, fid, request_id, resp)
             wake_waiting(rt)
             .Answered
         }
@@ -1772,6 +2004,10 @@ priv fn handle_exchange_request(
             } else {
                 try basalt_blood.engine.Engine.start(parsed.gen)
             }
+            if started is .Err(e) && e.kind == basalt_blood.engine.EngineErrorKind.Busy {
+                wait = true
+                started = .Ok(0u64)
+            }
 
             if !parsed.stream {
                 let (id, id_str) = std.sync.Shared.with_mutex(rt.inner) { mut st => next_request_id(mut st, parsed.kind) }
@@ -1787,9 +2023,12 @@ priv fn handle_exchange_request(
                             beat_ns: start_ns,
                         })
                     }
-                    let head = http.ResponseHead.ok()
-                    let _: () = head.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
-                    return .Pull { head: move head, flight: http.FlightId.new(id) }
+                    return .Pull { head: json_head(), flight: http.FlightId.new(id) }
+                }
+                if meta_m.seats > 1u32 && started is .Ok(h) {
+                    std.sync.Shared.with_mutex(rt.inner) { mut st => st.req_to_flight.insert(meta.request_id, id) }
+                    push_job(rt, id, meta.request_id, h, start_ns, (parsed, now_sec, meta_m.uses_control_marks), move begin)
+                    return .Pull { head: json_head(), flight: http.FlightId.new(id) }
                 }
                 let resp = answer_whole(rt, started, start_ns, parsed, id, now_sec, meta_m.uses_control_marks, move begin)
                 wake_waiting(rt)
@@ -1893,6 +2132,7 @@ priv fn handle_exchange_pull(
     let fid: u64 = flight.raw()
     let turn = step_waiting(rt, fid, mut out)
     if turn is .Hold { return .Wait }
+    if step_job(rt, fid) { return yield_pull(rt) }
     if drain_ready_body(rt, fid, mut out) is .Some(step) { return step }
     let fl_box_opt: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         st.flights.remove(fid)
@@ -2456,6 +2696,7 @@ priv fn handle_exchange_close(
     http.SseHub.unsubscribe_all(meta.conn_id)
     // One that was still waiting never got as far as the telemetry.
     let waited = false
+    let job: Option<WholeJob> = .None
     let abandoned: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         if st.req_to_flight.remove(meta.request_id) is .Some(fid) {
             let before = st.waiting.len()
@@ -2463,12 +2704,28 @@ priv fn handle_exchange_close(
             st.ui.queued = st.waiting.len()
             waited = st.ui.queued < before
             st.bodies.retain { b => b.fid != fid }
+            for i in 0u64..st.jobs.len() {
+                if st.jobs[i].fid == fid {
+                    job = st.jobs.try_remove(i)
+                    break
+                }
+            }
             let fl = st.flights.remove(fid)
             if fl is .Some(_) { st.m.active_streams.dec() }
             fl
         } else {
             .None
         }
+    }
+    if move job is .Some(left) {
+        let WholeJob { handle, label, run, .. } = move left
+        basalt_blood.engine.Engine.cancel(handle)
+        basalt_blood.engine.Engine.release(handle)
+        run.failed = .Some("the client left")
+        let m = share_metrics(rt)
+        let _ = end_whole(rt, run.answer(m, label.id_str, 0u64, 0u64), move label)
+        close_metrics(move m)
+        wake_waiting(rt)
     }
     if abandoned is .Some(fl_box) {
         let fl = fl_box.take()

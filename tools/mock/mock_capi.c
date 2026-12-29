@@ -50,6 +50,7 @@ struct BasaltSession {
     int pending, n_win;     /* an uncommitted window */
     int64_t win_pos;
     int64_t cap_hist;
+    long win_id;            /* the window it was last part of */
     int32_t win_in[64], win_out[64];
     int win_tree;
     int loan;               /* a prompt read is open (BASALT_PREFILL_MORE): its buffers are lent from the expert cache */
@@ -73,6 +74,8 @@ static struct BasaltModel g_model;
 enum { MOCK_SLOTS = 8 };
 static struct BasaltSession g_sess[MOCK_SLOTS];
 static int cfg_sessions = 1, n_sess;
+static long win_ids; static int win_sessions;   /* the last window, and how many sessions ran in it */
+static long cfg_kv_cells, batches;
 static const struct BasaltSession* last_draft;   /* the drafter has one result buffer: the last launch owns it */
 
 static int env_int(const char* k, int d) { const char* v = getenv(k); return v && *v ? atoi(v) : d; }
@@ -132,7 +135,7 @@ BASALT_CAPI_EXPORT int32_t basalt_open_model(const char* path, const BasaltLoadO
     cfg_window = env_int("MOCK_WINDOW", 8); cfg_decode = env_int("MOCK_DECODE_US", 0); cfg_draft = env_int("MOCK_DRAFT_US", 0);
     cfg_async = env_int("MOCK_DRAFT_ASYNC", 0); cfg_tree = env_int("MOCK_DRAFT_TREE", 0); cfg_prefill = env_int("MOCK_PREFILL_US", 0);
     cfg_copy = env_int("MOCK_COPY_US", 0); cfg_noise = env_int("MOCK_NOISE", 5);
-    cfg_experts = env_int("MOCK_EXPERTS", 128); cfg_fail_read = env_int("MOCK_FAIL_READ", 0);
+    cfg_experts = env_int("MOCK_EXPERTS", 128); cfg_fail_read = env_int("MOCK_FAIL_READ", 0); cfg_kv_cells = env_int("MOCK_KV_CELLS", 0);
     if (o->spec == 1) cfg_window = 1;
     cfg_sessions = o->max_sessions > 1 ? o->max_sessions : 1;
     if (cfg_sessions > MOCK_SLOTS) return fail(BASALT_ERR_INVALID_ARG, "max_sessions exceeds model limit");
@@ -147,9 +150,9 @@ BASALT_CAPI_EXPORT void basalt_close_model(BasaltModel* m) {
     if (f == NULL) return;
     fprintf(f, "{\"tokenize\":%ld,\"tokenize_bytes\":%ld,\"prefill_calls\":%ld,\"prefill_tokens\":%ld,\"prefill_cancelled\":%ld,\"decode\":%ld,"
             "\"rows\":%ld,\"emitted\":%ld,\"resampled\":%ld,\"set_mask\":%ld,\"draft_begin\":%ld,\"draft_end\":%ld,\"reset\":%ld,"
-            "\"reset_keep\":%ld,\"park\":%ld,\"restore\":%ld,\"parked_positions\":%ld,\"violations\":%ld}\n",
+            "\"reset_keep\":%ld,\"park\":%ld,\"restore\":%ld,\"parked_positions\":%ld,\"batches\":%ld,\"violations\":%ld}\n",
             S.tokenize, S.tokenize_bytes, S.prefill_calls, S.prefill_tokens, S.prefill_cancelled, S.decode, S.rows, S.emitted, S.resampled,
-            S.set_mask, S.draft_begin, S.draft_end, S.reset, S.reset_keep, S.park, S.restore, S.parked_positions, S.violations);
+            S.set_mask, S.draft_begin, S.draft_end, S.reset, S.reset_keep, S.park, S.restore, S.parked_positions, batches, S.violations);
     fclose(f);
 }
 BASALT_CAPI_EXPORT int32_t basalt_model_desc(const BasaltModel* m, BasaltModelDesc* d) {
@@ -179,6 +182,9 @@ static int32_t settled(BasaltSession* s, const char* who) {
 static int32_t kv_back(BasaltSession* s, int64_t n) {
     if (n <= s->backed) return BASALT_OK;
     if (s->loan) return fail(BASALT_ERR_INTERNAL, "elastic KV: a prompt's loan is still out");
+    int64_t all = n - s->backed;
+    for (int i = 0; i < n_sess; ++i) all += g_sess[i].backed;
+    if (cfg_kv_cells && all > cfg_kv_cells) { snprintf(g_err, sizeof g_err, "KV pool full"); return BASALT_ERR_REFUSED; }
     s->backed = n; return BASALT_OK;
 }
 static void clear_sess(BasaltSession* s) { s->pos = 0; s->backed = 0; s->pending = 0; s->n_draft = 0; free(s->mask); s->mask = NULL; }
@@ -213,7 +219,11 @@ BASALT_CAPI_EXPORT int32_t basalt_prefill_chunk(BasaltSession* s, const int32_t*
     if (pos != s->pos) return fail(BASALT_ERR_INTERNAL, "prefill away from the session's position");
     if (pos + n > MAX_CTX) return fail(BASALT_ERR_REFUSED, "prefill exceeds max_context");
     if (o && o->total_tokens < n) return fail(BASALT_ERR_INTERNAL, "total_tokens below this chunk");
-    if ((r = kv_back(s, pos + n))) return r;
+    if ((r = kv_back(s, pos + n))) {
+        if (n > 512) { need(s, pos + 512); s->pos = pos + 512; }   /* chunks read before the refusal stay in the state */
+        return r;
+    }
+    ++win_ids;
     s->loan = o && (o->flags & BASALT_PREFILL_MORE) && !(o->flags & BASALT_PREFILL_BETWEEN);
     if (cfg_fail_read && ++reads == cfg_fail_read) { s->loan = 1; fprintf(stderr, "mock: read failure injected\n"); snprintf(g_err, sizeof g_err, "injected read failure"); return BASALT_ERR_INTERNAL; }
     ++S.prefill_calls; need(s, pos + n);
@@ -269,6 +279,7 @@ BASALT_CAPI_EXPORT int32_t basalt_decode_window(BasaltSession* s, const int32_t*
     const int tree = n > 1 && s->tree && (f & BASALT_DECODE_DRAWN_DRAFTS);
     if (tree && (n > s->n_draft + 1 || memcmp(t + 1, s->draft, (size_t) (n - 1) * 4))) return fail(BASALT_ERR_INTERNAL, "a tree window whose rows are not the drafter's first nodes");
     const double t0 = now_us();
+    s->win_id = ++win_ids; win_sessions = 1;
     ++S.decode; S.rows += n; s->pending = 1; s->n_win = n; s->win_pos = pos; s->win_tree = -1; memcpy(s->win_in, t, (size_t) n * 4);
     int a = 0;
     if (tree) {   /* nodes: [wrong sibling of row 1, then the chain] */
@@ -296,6 +307,7 @@ BASALT_CAPI_EXPORT int32_t basalt_decode_window(BasaltSession* s, const int32_t*
     return BASALT_OK;
 }
 BASALT_CAPI_EXPORT int32_t basalt_commit_kept(BasaltSession* const* ss, const int32_t* k, int32_t n) {
+    if (n != win_sessions) return fail(BASALT_ERR_INTERNAL, "the kept rows do not match the last window's sessions");
     for (int i = 0; i < n; ++i) { const int32_t r = commit(ss[i], k[i]); if (r) return r; }
     return BASALT_OK;
 }
@@ -307,6 +319,9 @@ BASALT_CAPI_EXPORT int32_t basalt_decode_batch(BasaltModel* m, BasaltSession* co
     cfg_decode = 0;
     for (int i = 0; i < n && !r; rows += nt[i++]) r = basalt_decode_window(ss[i], t + rows, nt[i], pos[i], sp ? sp + i : NULL, f, out + rows, -1, NULL, oi ? oi + i : NULL);
     cfg_decode = each;
+    if (r == BASALT_ERR_REFUSED) for (int i = 0; i < n; ++i) ss[i]->pending = 0;   /* the engine backs every item before it runs any */
+    for (int i = 0; i < n; ++i) ss[i]->win_id = win_ids;
+    win_sessions = n; ++batches;
     if (!r && rows > 2 * cfg_window) return fail(BASALT_ERR_INTERNAL, "batch wider than batch_rows");
     busy_until(t0 + each * (1.0 + 0.14 * (rows - 1)));
     return r;
@@ -319,6 +334,7 @@ BASALT_CAPI_EXPORT int32_t basalt_session_set_grammar_mask(BasaltSession* s, con
 BASALT_CAPI_EXPORT int32_t basalt_session_draft_begin(BasaltSession* s, int32_t anchor, int64_t pos, int32_t most) {
     int32_t r = settled(s, "draft_begin"); if (r) return r;
     if (pos != s->pos) return fail(BASALT_ERR_INTERNAL, "drafts after a window the session did not keep");
+    if (s->win_id != win_ids) return fail(BASALT_ERR_INTERNAL, "drafts from rows another session's window or prompt replaced");
     ++S.draft_begin; need(s, pos + most + 2); s->hist[pos] = anchor; s->tree = cfg_tree && most >= 3;
     int n = 0; int64_t at = pos + 1;
     if (s->tree) { s->draft[n] = pick(s->hist, at, NULL) ^ 1; s->conf[n++] = 2.0f; }

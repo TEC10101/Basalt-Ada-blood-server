@@ -1,42 +1,39 @@
-# Multi-slot continuous batching: scope and proposal
+# Several replies at once
 
-Status: proposal, nothing implemented. Today `LiveEngine` runs one conversation; a second request waits in line.
+`--max-running N` (1 to 8, default 1) decodes up to N replies at once. Further requests wait in line.
 
-## What is already there
+## How it works
 
-- `basalt_decode_batch` runs one window for each of several sessions in one weight read, with deferred commit and a
-  grammar mask per session. `max_sessions > 1` allocates the slots.
-- The host side now yields after every window and every prompt stride, so requests can interleave on one thread.
+- **Seats.** Each running conversation has a seat: its engine session, live tokens, lookup drafter, and flight.
+  `LiveState` holds the seat in use in its own fields and `select_seat` swaps them, so the code for one reply is the code
+  for all. Parked checkpoints are shared by every seat.
+- **Placement.** A prompt goes to the idle seat whose conversation it continues, else an empty one, else the one longest
+  unused, whose conversation is parked first.
+- **Shared windows.** A reply's step plans its window and those of every other reply that is ready, runs them in one
+  `basalt_decode_batch`, and leaves the others their events. Rows are shared out (`batch_rows / replies`).
+- **On its own.** Draft trees (Muse Glimmer), replies with a forced tool opening ahead, and grammar masks the engine
+  applies itself take a window alone, in turn with the others.
+- **Prompts.** Beside a running reply even an expert model reads its prompt in steps of 8,192 tokens, so the reply pauses
+  for one step at a time.
+- **Memory.** All conversations draw on one KV pool. When it is short, idle conversations are parked first, then a new
+  prompt waits, then a running reply waits for another to end. If all of them wait, one gives its memory up and reads its
+  conversation again later.
 
-## What the C ABI lacks
+## Rules of the engine the code keeps
 
-| Gap | Consequence | Change |
-|---|---|---|
-| `flags` applies to the whole batch | `FIRST_CONT` and `DRAWN_DRAFTS` differ per request | per-item flags array (`basalt_decode_batch2`) |
-| No `draft_batch` export | each slot's drafter pass runs alone | export `ModelSession::draft_batch` |
-| No logprobs in a batch | logprobs requests | `basalt_session_row_logprobs` before a deferred commit (works today) |
+- The drafter has one result buffer and drafts from the rows of the last window: `select_seat` collects a seat's drafts
+  before leaving it.
+- `basalt_commit_kept` takes every session of the last window at once.
 
-## Host design
+`tools/mock/mock_capi.c` enforces both, and `check_live.py` requires replies that run together to read as they do alone.
 
-1. **Slots.** Split `LiveState` into the model (table, vocab, policy, tokenizer buffers) and `Vec<Slot>` (session handle,
-   `live_tokens`, `SuffixDrafter`, active flight, a queue of finished `StepEvent`s). Checkpoints stay shared: a park
-   handle restores into any slot.
-2. **Placement.** `start` takes the idle slot with the longest live match, else the least recently used one. With none
-   idle the request waits in a FIFO instead of failing.
-3. **Rounds.** `next_step(h)` returns the flight's queued event if there is one. Otherwise it runs a round: land every
-   slot's drafts, choose windows, one `decode_batch`, settle grammars, `commit_kept` once, launch drafts, and queue an
-   event for every other slot. The HTTP layer does not change.
-4. **Prompts.** At most one stride per round while others decode, flagged `BETWEEN | OTHERS`.
-5. **Policy.** One slot running takes today's path unchanged. Several share one `DraftPolicy` keyed by total rows.
+## Measured
 
-## Cost and risk
+`tools/two_sessions.py` on the RTX 4080, Qwen4, straight from the DLL: two batched replies make 1.39x and 1.47x the tokens
+of one (two loads); room for a second session costs a lone reply nothing measurable. `tools/gpu_two.py` measures the server.
 
-- About 600 to 800 lines in `ffi/basalt_capi.blood`, 40 in `server/http_server.blood`, 80 in the C bridge.
-- **VRAM is the open question.** Each slot holds its own KV, and on a 16 GiB card that comes out of the expert cache, so
-  a lone request may slow down just because a second slot exists.
+## Not done
 
-## Recommendation
-
-Measure before building: load Qwen4 with `max_sessions = 2` and run one stream. If single-stream decode drops by more
-than about 3%, make slots opt-in (`--max-running 2`). If two streams together do not reach 1.4x one stream, do not build
-it. `tools/two_sessions.py` takes both numbers from the installed DLL.
+- One drafter pass for all seats: the C ABI does not export the engine's `draft_batch`. Muse Glimmer needs it to batch at
+  all, since a pass for one session always drafts a tree.
+- Muse Glimmer at 256K context has no room for a second session on 16 GiB.

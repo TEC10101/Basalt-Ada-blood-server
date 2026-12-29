@@ -20,6 +20,8 @@ param(
     [int]$ExpertCache = 0,
     [int]$VramReserveMib = 700,
     [int]$Spec = 0,
+    # Replies decoded at once (1 to 8); the next requests wait in line.
+    [int]$MaxRunning = 1,
     [string]$Ablate = "",
     [switch]$NoResidentExperts,
     [switch]$Abliterated,
@@ -64,7 +66,8 @@ if ($Sim) {
         "--ple-io", $PleIo,
         "--expert-cache", "$ExpertCache",
         "--vram-reserve-mib", "$VramReserveMib",
-        "--spec", "$Spec"
+        "--spec", "$Spec",
+        "--max-running", "$MaxRunning"
     )
     if ($NoResidentExperts) {
         $argsList += "--no-resident-experts"

@@ -6,7 +6,7 @@
 Streams a reply and reports when its tokens reach the client. With --base, also requires NEW and OLD to produce the
 same greedy replies (text, finish reason, tool calls, logprobs) for plain, structured, and multi-turn requests.
 """
-import argparse, http.client, json, os, socket, subprocess, sys, tempfile, threading, time
+import argparse, http.client, json, os, random, re, socket, subprocess, sys, tempfile, threading, time
 
 PORT = 8089
 SCHEMA = {"type": "object", "required": ["name", "count"], "properties": {
@@ -170,11 +170,75 @@ def queue(exe, capi):
     return bad
 
 
+def crowd(exe, capi, rounds=4):
+    """Replies that run together must read as they do alone, whatever else runs, leaves, or takes the memory."""
+    user = lambda t: [{"role": "user", "content": t}]
+    tool = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+    kinds = [lambda i: {"messages": user("hello %d" % i), "max_tokens": 150},
+             lambda i: {"messages": user("give json %d" % i), "max_tokens": 200, "response_format": JSON_SCHEMA, "reasoning_effort": "none"},
+             lambda i: {"messages": user("json %d" % i), "max_tokens": 60, "response_format": {"type": "json_object"}, "reasoning_effort": "none", "logprobs": True, "top_logprobs": 2},
+             lambda i: {"messages": user("plain %d" % i), "max_tokens": 90, "logprobs": True, "top_logprobs": 1},
+             lambda i: {"messages": user("stop %d" % i), "max_tokens": 300, "stop": ["jumps"]},
+             lambda i: {"messages": user("tool %d" % i), "max_tokens": 120, "tools": tool, "tool_choice": "required"},
+             lambda i: {"messages": user("%d " % i + "x" * (9000 + 700 * i)), "max_tokens": 40},
+             lambda i: {"messages": user("one %d" % (i % 3)) + [{"role": "assistant", "content": "ok"}] + user("two %d" % i), "max_tokens": 80}]
+    rng, bad = random.Random(7), 0
+    base = {"MOCK_DECODE_US": "1500", "MOCK_DRAFT_US": "300", "MOCK_PREFILL_US": "2", "MOCK_NOISE": "8"}
+    for name, seats, env, args in (("two", 2, {}, []), ("three", 3, {}, []), ("two, async drafts", 2, {"MOCK_DRAFT_ASYNC": "1"}, []),
+                                   ("two, tree drafts", 2, {"MOCK_DRAFT_ASYNC": "1", "MOCK_DRAFT_TREE": "1"}, []), ("two, short of memory", 2, {"MOCK_KV_CELLS": "17000"}, []),
+                                   ("three, short of memory", 3, {"MOCK_KV_CELLS": "16500"}, ["--prefill-stride", "1000"]), ("two, dense", 2, {"MOCK_EXPERTS": "0"}, []),
+                                   ("two, no grammar drafts", 2, {}, ["--no-grammar-spec"])):
+        work = [dict(k(i), stream=False) for i in range(3) for k in kinds] + [dict(k(i), stream=True) for i in range(2) for k in (kinds[0], kinds[1], kinds[4], kinds[6])]
+
+        def tell(body):
+            if body["stream"]:
+                return raw(body)
+            r = ask(body)
+            return json.loads(re.sub(r'"call_[0-9_]+"', '"call"', json.dumps(r)))
+        s = Server(exe, capi, dict(base, **env))
+        try:
+            alone = [tell(w) for w in work]
+        finally:
+            s.close()
+        stats = os.path.join(tempfile.gettempdir(), "mock-stats-%d" % os.getpid())
+        s, wrong, ran = Server(exe, capi, dict(base, MOCK_STATS=stats, **env), ["--max-running", str(seats), *args]), [], 0
+        try:
+            for _ in range(rounds):
+                order = rng.sample(range(len(work)), len(work))
+
+                def worker():
+                    while True:
+                        try:
+                            k = order.pop()
+                        except IndexError:
+                            return
+                        time.sleep(delays.pop())
+                        if leaves.pop():
+                            raw(work[k], leave=0.01)
+                        elif tell(work[k]) != alone[k]:
+                            wrong.append(k)
+                delays, leaves = [rng.random() * 0.01 for _ in order], [rng.random() < 0.15 for _ in order]
+                ts = [threading.Thread(target=worker) for _ in range(seats + 2)]
+                [t.start() for t in ts]
+                [t.join() for t in ts]
+                ran += len(work)
+        finally:
+            broken = s.close()
+        counts = json.load(open(stats)) if os.path.exists(stats) else {}
+        os.path.exists(stats) and os.remove(stats)
+        print(f"together, {name}: {ran} requests, {len(wrong)} differ from alone, {broken} contract violations, {counts.get('batches', '?')} shared windows")
+        bad += len(wrong) + broken
+        if wrong:
+            print("  ", sorted(set(wrong)), json.dumps(work[wrong[0]])[:200])
+    return bad
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--exe", required=True)
     a.add_argument("--capi", required=True)
     a.add_argument("--base")
+    a.add_argument("--no-crowd", action="store_true", help="for builds without --max-running")
     a = a.parse_args()
     bad = 0
     if listening():
@@ -194,6 +258,8 @@ def main():
         print(f"FAIL: a failed prompt read: {failed} and the request after it: {after}")
         bad += 1
     bad += queue(a.exe, a.capi)
+    if not a.no_crowd:
+        bad += crowd(a.exe, a.capi)
     for name, env in MODES.items():
         env = dict(env)
         args = env.pop("ARGS", "").split()

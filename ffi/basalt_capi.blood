@@ -27,6 +27,7 @@ pub const BASALT_DECODE_DEFER_COMMIT: u32 = 8u32
 pub const BASALT_DECODE_OUT_COLD: u32 = 1u32
 pub const BASALT_PREFILL_MORE: u32 = 1u32
 pub const BASALT_PREFILL_BETWEEN: u32 = 4u32
+pub const BASALT_PREFILL_OTHERS: u32 = 8u32
 pub const BASALT_TOK_PARSE_SPECIAL: u32 = 1u32
 
 @derive(Copy)
@@ -525,6 +526,20 @@ pub extern service BasaltCapiIndirect {
         @ptr mut out_rows: [BasaltLogprobRow],
     ) -> i32
     @indirect fn commit_kept(fp: u64, sessions: U64Cell, kept: I32Cell, n_sessions: i32) -> i32
+    @indirect fn commit_kept_all(fp: u64, @ptr sessions: [u64], @ptr kept: [i32], n_sessions: i32) -> i32
+    @indirect fn decode_batch(
+        fp: u64,
+        model: u64,
+        @ptr sessions: [u64],
+        @ptr tokens: [i32],
+        @ptr n_tokens: [i32],
+        @ptr positions: [i64],
+        @ptr samplers: [BasaltSamplerParams],
+        flags: u32,
+        n_items: i32,
+        @ptr mut out_row_tokens: [i32],
+        @ptr mut out_infos: [BasaltDecodeOut],
+    ) -> i32
     @indirect fn session_reset_keep(fp: u64, sess: u64, keep_positions: i64) -> i32
     @indirect fn session_draft_begin(fp: u64, sess: u64, anchor_token: i32, pos: i64, max_drafts: i32) -> i32
     @indirect fn session_draft_end(
@@ -590,6 +605,7 @@ pub struct CapiTable {
     pub fp_sampler_params_default: u64
     pub fp_prefill_chunk: u64
     pub fp_decode_window: u64
+    pub fp_decode_batch: u64
     pub fp_session_set_grammar_mask: u64
     pub fp_session_resample_row: u64
     pub fp_session_row_logprobs: u64
@@ -663,6 +679,7 @@ pub fn load_capi_table(dll_path: str) -> CapiTable needs { BasaltDlSys, BasaltCa
             fp_sampler_params_default: BasaltDlSys.dlsym(h, c"basalt_sampler_params_default"),
             fp_prefill_chunk: BasaltDlSys.dlsym(h, c"basalt_prefill_chunk"),
             fp_decode_window: BasaltDlSys.dlsym(h, c"basalt_decode_window"),
+            fp_decode_batch: BasaltDlSys.dlsym(h, c"basalt_decode_batch"),
             fp_session_set_grammar_mask: BasaltDlSys.dlsym(h, c"basalt_session_set_grammar_mask"),
             fp_session_resample_row: BasaltDlSys.dlsym(h, c"basalt_session_resample_row"),
             fp_session_row_logprobs: BasaltDlSys.dlsym(h, c"basalt_session_row_logprobs"),
@@ -807,9 +824,43 @@ priv struct LiveFlight {
     drafts_offered: u64
     drafts_accepted: u64
     draft_windows: u64
+    /// The next window, picked while another reply's step looked for company.
+    plan: Option<WindowPlan>
+    /// Memory for more of this conversation was refused when `room_epoch` was one less than this (`0`: never): it tries
+    /// again once that has moved.
+    stalled_at: u64
+    room_tries: u32
+}
+
+/// One conversation's place in the engine. `LiveState` holds the one in use in its own fields (`select_seat`).
+priv struct Seat {
+    sess_h: u64
+    sfx: basalt_blood.engine.SuffixDrafter
+    live_tokens: Vec<i32>
+    live_valid: bool
+    park_due: bool
+    read_open: bool
+    active: Option<LiveFlight>
+    event: Option<basalt_blood.engine.StepEvent>
+    used_seq: u64
 }
 
 priv struct LiveState {
+    /// Every seat; the entry at `seat` is a blank while its fields are in use below.
+    seats: Vec<Seat>
+    seat: u64
+    /// The seat's next event, made by another reply's step (a batch).
+    event: Option<basalt_blood.engine.StepEvent>
+    used_seq: u64
+    seat_clock: u64
+    /// Rows one batched window may hold, over all its conversations (`0`: windows run one conversation each).
+    batch_rows: u64
+    /// Moves whenever a conversation gives memory back.
+    room_epoch: u64
+    /// A prompt did not fit beside the running replies: no new one is taken until one of them ends.
+    crowded: bool
+    /// The prompt stride was left to the model.
+    stride_auto: bool
     tbl: CapiTable
     model_h: u64
     sess_h: u64
@@ -1030,6 +1081,23 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
         fail CapiLoadError { message: "basalt_session_create failed ($rc_sess): $err" }
     }
 
+    let n_seats: u64 = if opts.max_sessions > 1i32 { opts.max_sessions.to_u64() } else { 1u64 }
+    let seats: Vec<Seat> = Vec.with_capacity<Seat>(n_seats)
+    seats.push(blank_seat())
+    while seats.len() < n_seats {
+        let more = U64Cell { value: 0u64 }
+        let rc_more = BasaltCapiIndirect.session_create(tbl.fp_session_create, model_cell.value, mut more)
+        if rc_more != BASALT_OK || more.value == 0u64 {
+            let err = capi_last_err_str(tbl)
+            BasaltCapiIndirect.close_model(tbl.fp_close_model, model_cell.value)
+            let _ = BasaltDlSys.dlclose(tbl.dll_handle)
+            fail CapiLoadError { message: "basalt_session_create failed ($rc_more): $err" }
+        }
+        let seat = blank_seat()
+        seat.sess_h = more.value
+        seats.push(move seat)
+    }
+
     let ss0 = empty_session_stats()
     if tbl.fp_session_stats != 0u64 {
         let _ = BasaltCapiIndirect.session_stats(tbl.fp_session_stats, sess_cell.value, mut ss0)
@@ -1120,7 +1188,21 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
         }
     }
 
+    let can_defer = tbl.fp_session_resample_row != 0u64 && tbl.fp_session_row_logprobs != 0u64 && tbl.fp_commit_kept != 0u64
     std.sync.Mutex.new(LiveState {
+        seats: move seats,
+        seat: 0u64,
+        event: .None,
+        used_seq: 0u64,
+        seat_clock: 1u64,
+        batch_rows: if n_seats > 1u64 && can_defer && tbl.fp_decode_batch != 0u64 && desc.batch_rows > 1i32 {
+            desc.batch_rows.to_u64()
+        } else {
+            0u64
+        },
+        room_epoch: 0u64,
+        crowded: false,
+        stride_auto: cfg.prefill_stride < 0i64,
         tbl,
         model_h: model_cell.value,
         sess_h: sess_cell.value,
@@ -1153,10 +1235,7 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
         prefill_stride: resolve_stride(cfg.prefill_stride, desc.n_expert),
         read_open: false,
         prefix_capture: cfg.prefix_capture,
-        grammar_spec: cfg.grammar_spec
-            && tbl.fp_session_resample_row != 0u64
-            && tbl.fp_session_row_logprobs != 0u64
-            && tbl.fp_commit_kept != 0u64,
+        grammar_spec: cfg.grammar_spec && can_defer,
         shared_prefix: [],
         capturing: false,
         capture_return: [],
@@ -1254,6 +1333,11 @@ priv fn close_live_state(mut st: LiveState) needs { BasaltDlSys, BasaltCapiIndir
         if fl.grammar_sess is .Some(gs) {
             gs.close()
         }
+    }
+    for k in 0u64..st.seats.len() {
+        if k == st.seat { continue }
+        if st.seats[k].active is .Some(fl) && fl.grammar_sess is .Some(gs) { gs.close() }
+        BasaltCapiIndirect.session_destroy(st.tbl.fp_session_destroy, st.seats[k].sess_h)
     }
     release_all_checkpoints(mut st)
     if st.grammar_vocab_h != 0u64 {
@@ -1465,6 +1549,147 @@ priv fn drain_utf8_carry(mut fl: LiveFlight) -> str {
     }
 }
 
+/// Times one reply may be put off for memory before it fails: a bound on two that can never fit together.
+priv const MAX_ROOM_TRIES: u32 = 64u32
+
+priv fn blank_seat() -> Seat {
+    Seat {
+        sess_h: 0u64,
+        sfx: basalt_blood.engine.SuffixDrafter.new(),
+        live_tokens: [],
+        live_valid: false,
+        park_due: false,
+        read_open: false,
+        active: .None,
+        event: .None,
+        used_seq: 0u64,
+    }
+}
+
+priv fn swap_seat(mut st: LiveState, k: u64) {
+    std.mem.swap(mut st.sess_h, mut st.seats[k].sess_h)
+    std.mem.swap(mut st.sfx, mut st.seats[k].sfx)
+    std.mem.swap(mut st.live_tokens, mut st.seats[k].live_tokens)
+    std.mem.swap(mut st.live_valid, mut st.seats[k].live_valid)
+    std.mem.swap(mut st.park_due, mut st.seats[k].park_due)
+    std.mem.swap(mut st.read_open, mut st.seats[k].read_open)
+    std.mem.swap(mut st.active, mut st.seats[k].active)
+    std.mem.swap(mut st.event, mut st.seats[k].event)
+    std.mem.swap(mut st.used_seq, mut st.seats[k].used_seq)
+}
+
+/// Brings seat `k` into use. Drafts behind the seat left are collected first: the drafter keeps one block, and drafts it
+/// from the rows of the last window that ran.
+priv fn select_seat(mut st: LiveState, k: u64) needs { BasaltCapiIndirect } {
+    if k == st.seat { return }
+    if std.mem.take(mut st.active) is .Some(fl) {
+        let left = move fl
+        if left.drafting != DraftStage.None { land_drafts(mut st, mut left) }
+        st.active = .Some(move left)
+    }
+    swap_seat(mut st, st.seat)
+    swap_seat(mut st, k)
+    st.seat = k
+}
+
+priv fn seat_of(st: LiveState, handle: u64) -> Option<u64> {
+    if st.active is .Some(fl) && fl.id == handle { return .Some(st.seat) }
+    for k in 0u64..st.seats.len() {
+        if st.seats[k].active is .Some(fl) && fl.id == handle { return .Some(k) }
+    }
+    .None
+}
+
+/// Replies running in seats other than the one in use.
+priv fn others_running(st: LiveState) -> u64 {
+    let n: u64 = 0u64
+    for k in 0u64..st.seats.len() {
+        if st.seats[k].active is .Some(_) { n += 1u64 }
+    }
+    n
+}
+
+/// The seat a prompt goes to: the idle one whose conversation it continues, else an empty one, else the one longest unused.
+priv fn pick_seat(st: LiveState, prompt: [i32], prefill_n: u64) -> u64 {
+    let best: u64 = st.seat
+    let best_len: u64 = 0u64
+    let best_seq: u64 = 0u64
+    let found = false
+    for k in 0u64..st.seats.len() {
+        let here = k == st.seat
+        if (if here { st.active is .Some(_) } else { st.seats[k].active is .Some(_) }) { continue }
+        let valid = if here { st.live_valid } else { st.seats[k].live_valid }
+        let tokens = if here { st.live_tokens.view_of() } else { st.seats[k].live_tokens.view_of() }
+        let len: u64 = if valid && tokens_prefix_match(tokens, prompt, prefill_n) { tokens.len() } else { 0u64 }
+        let seq: u64 = if !valid || tokens.len() == 0u64 { 0u64 } else if here { st.used_seq } else { st.seats[k].used_seq }
+        if !found || len > best_len || (len == best_len && seq < best_seq) {
+            found = true
+            best = k
+            best_len = len
+            best_seq = seq
+        }
+    }
+    best
+}
+
+/// Gives the memory of the conversation in use back.
+priv fn empty_seat(mut st: LiveState) needs { BasaltCapiIndirect } {
+    st.live_valid = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h) == BASALT_OK
+    st.live_tokens.clear()
+    st.room_epoch += 1u64
+}
+
+/// Gives the memory of every idle conversation back (each is parked first if it was due), the seat in use aside.
+priv fn free_idle_seats(mut st: LiveState) -> bool needs { BasaltCapiIndirect } {
+    let home = st.seat
+    let freed = false
+    for k in 0u64..st.seats.len() {
+        if k == home || st.seats[k].active is .Some(_) || st.seats[k].live_tokens.len() == 0u64 { continue }
+        select_seat(mut st, k)
+        close_read(mut st)
+        park_if_due(mut st)
+        empty_seat(mut st)
+        freed = true
+    }
+    select_seat(mut st, home)
+    freed
+}
+
+/// The engine had no memory for the reply in use to go on. It waits for another one to end. When all of them wait, it gives
+/// its own memory to them and reads its conversation again later. Alone, `why` is its end.
+priv fn wait_for_room(mut st: LiveState, why: str) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect } {
+    if free_idle_seats(mut st) { return .Prefill { done_tokens: 0u32, total_tokens: 0u32 } }
+    if others_running(st) == 0u64 { return .Failed { message: why.clone() } }
+    let moving = false
+    for k in 0u64..st.seats.len() {
+        if st.seats[k].active is .Some(fl) && fl.stalled_at != st.room_epoch + 1u64 { moving = true }
+    }
+    let .Some(taken) = std.mem.take(mut st.active) else { return .Failed { message: why.clone() } }
+    let fl = move taken
+    fl.room_tries += 1u32
+    if fl.room_tries > MAX_ROOM_TRIES {
+        st.active = .Some(move fl)
+        return .Failed { message: why.clone() }
+    }
+    if !moving {
+        if !st.live_valid {
+            st.active = .Some(move fl)
+            return .Failed { message: why.clone() }
+        }
+        if fl.prompt.len() == 0u64 {
+            fl.prompt = st.live_tokens.clone()
+            fl.prompt_end = st.live_tokens.len()
+        }
+        fl.plan = .None
+        fl.n_draft = 0i32
+        fl.sfx_cached = false
+        empty_seat(mut st)
+    }
+    fl.stalled_at = st.room_epoch + 1u64
+    st.active = .Some(move fl)
+    .Prefill { done_tokens: 0u32, total_tokens: 0u32 }
+}
+
 /// Lands the drafts launched behind the last window (launching them first if that was put off) and gives the policy that
 /// window's lesson. Runs before any other engine call: the engine takes nothing between a launch and its collection.
 priv fn land_drafts(mut st: LiveState, mut fl: LiveFlight) needs { BasaltCapiIndirect } {
@@ -1542,7 +1767,8 @@ priv fn read_prompt(mut st: LiveState, tokens: [i32], from: u64, to: u64, left: 
         struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
         // Expert models lend cache slots to a read, and elastic KV cannot grow for the next stretch while they are out:
         // BETWEEN has the engine take them back after each one.
-        flags: if left > n { BASALT_PREFILL_MORE | BASALT_PREFILL_BETWEEN } else { 0u32 },
+        flags: (if left > n { BASALT_PREFILL_MORE | BASALT_PREFILL_BETWEEN } else { 0u32 })
+            | (if others_running(st) > 0u64 { BASALT_PREFILL_OTHERS } else { 0u32 }),
         total_tokens: left.to_i32(),
         reserved0: 0i32,
         rows_after: (left - n).to_i64(),
@@ -1599,6 +1825,11 @@ priv const DEFAULT_PREFILL_STRIDE: u64 = 8_192u64
 priv fn resolve_stride(asked: i64, n_expert: i64) -> u64 {
     if asked >= 0i64 { return asked.to_u64() }
     if n_expert > 0i64 { 0u64 } else { DEFAULT_PREFILL_STRIDE }
+}
+
+/// The stride in force: beside running replies even an expert model reads in steps, or they would all stand still.
+priv fn stride_now(st: LiveState) -> u64 {
+    if st.stride_auto && st.prefill_stride == 0u64 && others_running(st) > 0u64 { DEFAULT_PREFILL_STRIDE } else { st.prefill_stride }
 }
 
 /// Where the stretch that starts at `from` ends. Stretches end at multiples of the stride, so the engine's own prompt
@@ -1670,12 +1901,17 @@ priv fn note_shared_prefix(mut st: LiveState, prefill_n: u64, reused: u64) {
 /// One idle tick: park the conversation whose reply just ended, then read a noted shared prefix (a stride per tick), park
 /// it, and put the conversation back. A request that arrives in between simply starts from what is there.
 priv fn idle_step(mut st: LiveState) needs { BasaltCapiIndirect } {
-    if st.active is .Some(_) { return }
-    if !st.capturing { close_read(mut st) }
-    if st.park_due {
-        park_if_due(mut st)
-        st.idle_ticks = 0u32
-        return
+    if st.active is .Some(_) || others_running(st) > 0u64 { return }
+    if !st.capturing {
+        for k in 0u64..st.seats.len() {
+            select_seat(mut st, k)
+            close_read(mut st)
+            if st.park_due {
+                park_if_due(mut st)
+                st.idle_ticks = 0u32
+                return
+            }
+        }
     }
     if st.shared_prefix.len() == 0u64 { return }
     st.idle_ticks += 1u32
@@ -1687,6 +1923,8 @@ priv fn idle_step(mut st: LiveState) needs { BasaltCapiIndirect } {
                 return
             }
         }
+        let none: [i32; 1] = [-1i32]
+        select_seat(mut st, pick_seat(st, none, 0u64))
         st.capture_return.clear()
         if st.live_valid { push_tokens(mut st.capture_return, st.live_tokens.view_of()) }
         if !reset_session(mut st, st.shared_prefix.len()) {
@@ -1787,6 +2025,692 @@ priv fn build_done_event(st: LiveState, fl: LiveFlight, reason: str) -> basalt_b
     }
 }
 
+/// A window ready to run: what `plan_window` decided for one conversation.
+priv struct WindowPlan {
+    in_toks: [i32; 32]
+    win_t: i32
+    from_sfx: bool
+    sfx_match: i32
+    grammar_cut: bool
+    /// A draft tree, which only a window of its own can verify.
+    is_tree: bool
+    has_grammar: bool
+    /// Its picks are checked against the grammar before the commit.
+    checked: bool
+    can_neural_draft: bool
+    want_lp: bool
+    dec_flags: u32
+}
+
+priv enum Planned {
+    Window(WindowPlan)
+    /// The reply is over: nothing left to run.
+    Event(basalt_blood.engine.StepEvent)
+}
+
+/// Lands the drafts behind the last window and picks the next one, `row_cap` rows at most.
+priv fn plan_window(mut st: LiveState, mut fl: LiveFlight, row_cap: i32) -> Planned needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    // A reply that is over needs no drafts, but ones already launched have to land.
+    if fl.drafting is .Due && (fl.cancelled || fl.completion_tokens >= fl.max_tokens) { fl.drafting = .None }
+    land_drafts(mut st, mut fl)
+
+    let ctx_full: bool = st.desc.max_context > 0i64 && fl.pos >= st.desc.max_context
+    if fl.cancelled || fl.pending_eos || fl.completion_tokens >= fl.max_tokens || !fl.has_next_input || ctx_full {
+        let reason = if fl.cancelled || fl.pending_eos {
+            "stop"
+        } else if fl.completion_tokens >= fl.max_tokens || ctx_full {
+            "length"
+        } else {
+            "stop"
+        }
+        // Parking copies the whole conversation to host memory; the reply's last bytes do not wait for it.
+        if !fl.cancelled && st.live_valid { st.park_due = true }
+        return .Event(build_done_event(st, fl, reason))
+    }
+
+    let has_grammar: bool = fl.grammar_sess is .Some(_)
+    // Under a grammar every pick is checked before the window is committed, so drafts are as safe as without one.
+    let checked: bool = has_grammar && st.grammar_spec && fl.mask_buf.len() > 0u64
+    let can_spec: bool = (!has_grammar || checked) && st.max_window > 1i32
+    let can_neural_draft: bool = can_spec
+        && st.tbl.fp_session_draft_begin != 0u64
+        && st.tbl.fp_session_draft_end != 0u64
+
+    // Select verify window width T: DFlash2 neural drafts vs SuffixDrafter prompt lookup
+    // Reuse the suffix proposal cached at the end of the previous window when available.
+    let sfx_buf: [i32; 32] = fl.sfx_ids
+    let from_sfx: bool = false
+    let sfx_match: i32 = 0i32
+    let win_t: i32 = 1i32
+    if can_spec && !fl.first_window {
+        let max_dr: i32 = st.max_window - 1i32
+        let is_tree: bool = fl.n_draft > 0i32 && fl.draft_conf[0u64] > 1.5f32
+        let sfx_k: i32 = if fl.sfx_cached {
+            sfx_match = fl.sfx_match
+            fl.sfx_k
+        } else {
+            let k = st.sfx.propose(max_dr, mut sfx_buf)
+            sfx_match = st.sfx.last_match
+            k
+        }
+        fl.sfx_cached = false
+        let allow_override: bool = sfx_match >= basalt_blood.engine.SUFFIX_LONG_ORDER
+            && (is_tree || fl.n_draft == 0i32 || fl.draft_conf[0u64] < 0.85f32)
+        let usable_sfx: bool = sfx_k > 0i32
+            && (fl.n_draft == 0i32 || sfx_buf[0u64] == fl.draft_ids[0u64] || allow_override)
+        if usable_sfx {
+            let pick = st.draft_policy.choose_window(fl.draft_conf, fl.n_draft, sfx_k, sfx_match)
+            if pick.lookup {
+                from_sfx = true
+                win_t = pick.t
+            } else if is_tree {
+                win_t = fl.n_draft + 1i32
+            } else {
+                win_t = pick.t
+            }
+        } else if fl.n_draft > 0i32 {
+            win_t = if is_tree {
+                fl.n_draft + 1i32
+            } else {
+                st.draft_policy.window(fl.draft_conf, fl.n_draft)
+            }
+        }
+    }
+    if win_t > st.max_window { win_t = st.max_window }
+    // A batch's rows are shared out. A tree's rows are no sequence to cut: it runs on its own.
+    if win_t > row_cap && (from_sfx || fl.n_draft == 0i32 || fl.draft_conf[0u64] < 1.5f32) { win_t = row_cap }
+    if win_t > 32i32 { win_t = 32i32 }
+    let rem_tokens: i64 = (fl.max_tokens - fl.completion_tokens).to_i64()
+    if rem_tokens < win_t.to_i64() { win_t = if rem_tokens > 1i64 { rem_tokens.to_i32() } else { 1i32 } }
+    if st.desc.max_context > 0i64 {
+        let rem_ctx: i64 = st.desc.max_context - fl.pos
+        if rem_ctx < win_t.to_i64() { win_t = if rem_ctx > 1i64 { rem_ctx.to_i32() } else { 1i32 } }
+    }
+    if win_t < 1i32 { win_t = 1i32 }
+    if win_t <= 1i32 { from_sfx = false }
+
+    let in_toks: [i32; 32] = [0i32; 32]
+    in_toks[0u64] = fl.next_input_token
+    let n_dr_used: u64 = if win_t > 1i32 { (win_t - 1i32).to_u64() } else { 0u64 }
+    for i in 0u64..n_dr_used {
+        in_toks[i + 1u64] = if from_sfx { sfx_buf[i] } else { fl.draft_ids[i] }
+    }
+    // When forcing a tool call after `</think>`, clamp `win_t` so `</think>` never sits before
+    // the final emitted row (mathematically guaranteeing zero speculative overshoot past `</think>`).
+    if !fl.forced_after_think.is_empty() && st.tok_think_close >= 0i32 && win_t > 1i32 {
+        for i in 1u64..win_t.to_u64() {
+            if in_toks[i] == st.tok_think_close {
+                win_t = i.to_i32()
+                if win_t <= 1i32 { from_sfx = false }
+                break
+            }
+        }
+    }
+
+    // Rows behind a draft the grammar would refuse are wasted. A tree's nodes are no sequence and stay whole.
+    let is_tree_win: bool = win_t > 1i32 && !from_sfx && fl.draft_conf[0u64] > 1.5f32
+    let grammar_cut = false
+    if checked && win_t > 1i32 && !is_tree_win && fl.grammar_sess is .Some(gs) {
+        let keep: i32 = gs.allowed_prefix(in_toks[1u64..win_t.to_u64()]).to_i32() + 1i32
+        if keep < win_t {
+            win_t = keep
+            grammar_cut = true
+            if win_t <= 1i32 { from_sfx = false }
+        }
+    }
+
+    let dec_flags: u32 = if checked { BASALT_DECODE_DEFER_COMMIT } else { 0u32 }
+    if !fl.first_window && fl.completion_tokens == 1u32 {
+        dec_flags = dec_flags | BASALT_DECODE_FIRST_CONT
+    }
+    if win_t > 1i32 && !from_sfx {
+        dec_flags = dec_flags | BASALT_DECODE_DRAWN_DRAFTS
+    }
+    .Window(WindowPlan {
+        in_toks,
+        win_t,
+        from_sfx,
+        sfx_match,
+        grammar_cut,
+        is_tree: is_tree_win,
+        has_grammar,
+        checked,
+        can_neural_draft,
+        want_lp: fl.top_logprobs >= 0i32 && fl.logprob_buf.len() >= win_t.to_u64(),
+        dec_flags,
+    })
+}
+
+/// Settles a window whose commit was put off: how many rows stay (`dec_out` says the same), or why none can.
+priv fn settle_window(
+    mut st: LiveState,
+    mut fl: LiveFlight,
+    mut w: WindowPlan,
+    mut out_toks: [i32; 32],
+    mut dec_out: BasaltDecodeOut,
+) -> Option<str> needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let in_toks: [i32; 32] = w.in_toks
+    let win_t: i32 = w.win_t
+    let dec_flags: u32 = w.dec_flags
+    let want_lp: bool = w.want_lp
+    let kept: u64 = if w.checked && fl.grammar_sess is .Some(gs) {
+        let greedy: bool = (fl.sampler.flags & BASALT_SAMPLE_GREEDY) != 0u32
+        let linear: bool = dec_out.tree_accepted < 0i32 && ((dec_flags & BASALT_DECODE_DRAWN_DRAFTS) == 0u32 || greedy)
+        let acc: i32 = std.num.min(dec_out.n_accepted, win_t - 1i32)
+        settle_grammar_window(mut st, mut fl, gs, in_toks, mut out_toks, win_t, acc, linear, mut w.grammar_cut)
+    } else {
+        std.num.min(dec_out.n_emitted, win_t).to_u64()
+    }
+    let lp_rc: i32 = if want_lp && kept > 0u64 {
+        BasaltCapiIndirect.session_row_logprobs(
+            st.tbl.fp_session_row_logprobs,
+            st.sess_h,
+            0i32,
+            kept.to_i32(),
+            out_toks,
+            fl.top_logprobs,
+            mut fl.logprob_buf.view_of_mut(),
+        )
+    } else {
+        BASALT_OK
+    }
+    if kept == 0u64 || lp_rc != BASALT_OK { return .Some(capi_last_err_str(st.tbl)) }
+    dec_out.n_emitted = kept.to_i32()
+    dec_out.n_accepted = kept.to_i32() - 1i32
+    .None
+}
+
+/// Takes in a committed window: the tokens it made, and the drafts launched for the next one.
+/// `shared`: it ran in a batch, whose time says nothing about a window alone.
+priv fn finish_window(
+    mut st: LiveState,
+    move fl: LiveFlight,
+    w: WindowPlan,
+    out_toks: [i32; 32],
+    dec_out: BasaltDecodeOut,
+    round_t0: u64,
+    shared: bool,
+) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let WindowPlan { in_toks, win_t, from_sfx, sfx_match, grammar_cut, has_grammar, checked, can_neural_draft, want_lp, .. } = w
+    let n_emitted: i32 = if dec_out.n_emitted > win_t { win_t } else { dec_out.n_emitted }
+    let n_emit_u64: u64 = n_emitted.to_u64()
+    // Keep st.live_tokens bit-exact with basalt_capi.cpp update_session_history_after_commit
+    if st.live_valid {
+        st.live_tokens.push(in_toks[0u64])
+        for i in 1u64..n_emit_u64 {
+            st.live_tokens.push(out_toks[i - 1u64])
+        }
+    }
+    fl.pos += n_emitted.to_i64()
+    fl.sampler.counter += n_emit_u64
+    fl.draft_windows += 1u64
+    if win_t > 1i32 {
+        fl.drafts_offered += (win_t - 1i32).to_u64()
+        if dec_out.n_accepted > 0i32 {
+            fl.drafts_accepted += dec_out.n_accepted.to_u64()
+        }
+    }
+
+    // Batch-detokenize ALL verified non-EOS tokens of this window into one SSE delta!
+    let emit_count: u32 = 0u32
+    let last_emitted: i32 = 0i32
+    let hit_eos: bool = false
+    for i in 0u64..n_emit_u64 {
+        let tok = out_toks[i]
+        if is_stop_token(st, tok) {
+            hit_eos = true
+            fl.pending_eos = true
+            fl.has_next_input = false
+            break
+        }
+        st.sfx.append_one(tok)
+        append_detok_bytes(mut st, mut fl, tok)
+        emit_count += 1u32
+        last_emitted = tok
+        if fl.completion_tokens + emit_count >= fl.max_tokens {
+            fl.has_next_input = false
+            break
+        }
+    }
+    fl.completion_tokens += emit_count
+
+    if has_grammar && !checked && !hit_eos && emit_count > 0u32 {
+        if fl.grammar_sess is .Some(gs) {
+            let _ = gs.accept_token(last_emitted)
+        }
+    }
+
+    // Save confidences of the window that just ran before launching next draft block
+    let prev_conf: [f32; 32] = fl.draft_conf
+    let was_first: bool = fl.first_window
+    let was_drafter_before: bool = fl.drafter_before
+    fl.n_draft = 0i32
+
+    let can_continue: bool = !hit_eos
+        && fl.has_next_input
+        && (st.desc.max_context <= 0i64 || fl.pos < st.desc.max_context)
+    // If `tool_choice` forced a call after thinking and `</think>` just landed as the final token,
+    // prefill `[</think>, <tool_call>\n, <function=NAME>\n...]` seamlessly into the live session!
+    let injected_forced: bool = false
+    if can_continue
+        && !fl.forced_after_think.is_empty()
+        && st.tok_think_close >= 0i32
+        && emit_count > 0u32
+        && last_emitted == st.tok_think_close
+    {
+        let forced_str = fl.forced_after_think.clone()
+        fl.forced_after_think = ""
+        let inj: Vec<i32> = Vec.with_capacity<i32>(16u64)
+        inj.push(st.tok_think_close)
+        if forced_str.starts_with("<tool_call>\n") {
+            let _ = tokenize_append(st.tbl, st.model_h, b"<tool_call>\n", true, mut st.seg_buf, mut inj)
+            if forced_str.len() > 12u64 {
+                let fb: [u8] = forced_str
+                let _ = tokenize_append(st.tbl, st.model_h, fb[12u64..fb.len()], false, mut st.seg_buf, mut inj)
+            }
+        } else {
+            let fb: [u8] = forced_str
+            let _ = tokenize_append(st.tbl, st.model_h, fb, true, mut st.seg_buf, mut inj)
+        }
+        if inj.len() >= 2u64 && (st.desc.max_context <= 0i64 || fl.pos + inj.len().to_i64() <= st.desc.max_context) {
+            let pf_cnt: u64 = inj.len() - 1u64
+            let popts = BasaltPrefillOpts {
+                struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
+                flags: 0u32,
+                total_tokens: pf_cnt.to_i32(),
+                reserved0: 0i32,
+                rows_after: -1i64,
+            }
+            let cancel = I32Cell { value: 0i32 }
+            let processed = I32Cell { value: 0i32 }
+            let rc_inj = BasaltCapiIndirect.prefill_chunk(
+                st.tbl.fp_prefill_chunk,
+                st.sess_h,
+                inj.view_of()[0u64..pf_cnt],
+                pf_cnt.to_i32(),
+                fl.pos,
+                popts,
+                0u64,
+                0u64,
+                mut cancel,
+                mut processed,
+            )
+            if rc_inj == BASALT_OK {
+                if st.live_valid {
+                    for j in 0u64..pf_cnt { st.live_tokens.push(inj[j]) }
+                }
+                fl.pos += pf_cnt.to_i64()
+                fl.next_input_token = inj[pf_cnt]
+                for j in 1u64..inj.len() {
+                    st.sfx.append_one(inj[j])
+                    append_detok_bytes(mut st, mut fl, inj[j])
+                }
+                injected_forced = true
+            }
+        }
+    }
+    if can_continue && !injected_forced {
+        let anchor: i32 = out_toks[n_emit_u64 - 1u64]
+        fl.next_input_token = anchor
+        if can_neural_draft {
+            let max_dr: i32 = st.max_window - 1i32
+            // Compute suffix lookup once and cache it on `fl` for the next window's verify decision.
+            let pre_k: i32 = st.sfx.propose(max_dr, mut fl.sfx_ids)
+            let pre_match: i32 = st.sfx.last_match
+            fl.sfx_k = pre_k
+            fl.sfx_match = pre_match
+            fl.sfx_cached = true
+            // The grammar may prune any lookup, and a launch is what leaves drafts behind it then.
+            let skip_for_sfx: bool = !has_grammar && basalt_blood.engine.suffix_replaces_launch(
+                pre_match,
+                pre_k,
+                st.max_window,
+                st.draft_policy.lookup_rate(pre_match) >= 0.90,
+            )
+            if !skip_for_sfx && st.draft_policy.draft_next() {
+                // This window's tokens go to the client while the drafter runs. Where the launch itself waits for
+                // the drafts, it is put off to the next step, or the tokens would wait for it too.
+                if st.launch_min_ns > DRAFT_BLOCKING_NS { fl.drafting = .Due } else { launch_drafts(mut st, mut fl) }
+            }
+        }
+    }
+
+    if !was_first {
+        let wall_ms: f64 = (std.perf.now_ns() - round_t0).to_f64() / 1_000_000.0
+        fl.note = RoundNote {
+            open: true,
+            from_sfx,
+            grammar_cut,
+            win_t,
+            n_accepted: dec_out.n_accepted,
+            n_emitted,
+            sfx_match,
+            drafter_before: was_drafter_before,
+            cold: shared || (dec_out.flags & BASALT_DECODE_OUT_COLD) != 0u32,
+            ms: if wall_ms > dec_out.capture_ms { wall_ms - dec_out.capture_ms } else { 0.0 },
+            conf: prev_conf,
+        }
+    }
+
+    fl.first_window = false
+
+    if emit_count > 0u32 {
+        let piece = drain_utf8_carry(mut fl)
+        let lp_json: str = if want_lp {
+            format_logprob_entries_json(mut st, fl.logprob_buf.view_of(), emit_count.to_u64())
+        } else {
+            ""
+        }
+        let d_len: u32 = if win_t > 0i32 { win_t.to_u32() } else { 1u32 }
+        let d_off = fl.drafts_offered
+        let d_acc = fl.drafts_accepted
+        st.active = .Some(move fl)
+        return .Token {
+            token_id: last_emitted,
+            text: piece,
+            token_count: emit_count,
+            draft_len: d_len,
+            drafts_offered: d_off,
+            drafts_accepted: d_acc,
+            logprobs_json: lp_json,
+        }
+    }
+
+    if st.live_valid { st.park_due = true }
+    let res = build_done_event(st, fl, "stop")
+    st.active = .Some(move fl)
+    res
+}
+
+/// Runs a planned window on its own.
+priv fn run_window(mut st: LiveState, move fl: LiveFlight, move w: WindowPlan) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let out_toks: [i32; 32] = [0i32; 32]
+    let WindowPlan { in_toks, win_t, checked, want_lp, dec_flags, .. } = w
+    // An engine without the deferred commit takes the mask up front, one row at a time.
+    if !checked && fl.grammar_sess is .Some(gs) && st.tbl.fp_session_set_grammar_mask != 0u64 && fl.mask_buf.len() > 0u64 {
+        if gs.fill_bitmask(mut fl.mask_buf.view_of_mut()) {
+            let _ = BasaltCapiIndirect.session_set_grammar_mask(
+                st.tbl.fp_session_set_grammar_mask,
+                st.sess_h,
+                fl.mask_buf,
+                fl.mask_buf.len(),
+            )
+        }
+    }
+
+    let round_t0: u64 = std.perf.now_ns()
+    let dec_out = empty_decode_out()
+    let rc = if want_lp && !checked {
+        BasaltCapiIndirect.decode_window_lp(
+            st.tbl.fp_decode_window,
+            st.sess_h,
+            in_toks,
+            win_t,
+            fl.pos,
+            fl.sampler,
+            dec_flags,
+            mut out_toks,
+            fl.top_logprobs,
+            mut fl.logprob_buf.view_of_mut(),
+            mut dec_out,
+        )
+    } else {
+        BasaltCapiIndirect.decode_window(
+            st.tbl.fp_decode_window,
+            st.sess_h,
+            in_toks,
+            win_t,
+            fl.pos,
+            fl.sampler,
+            dec_flags,
+            mut out_toks,
+            -1i32,
+            0u64,
+            mut dec_out,
+        )
+    }
+    if rc == BASALT_ERR_REFUSED && st.seats.len() > 1u64 {
+        let err = capi_last_err_str(st.tbl)
+        fl.plan = .Some(move w)
+        st.active = .Some(move fl)
+        return wait_for_room(mut st, "decode_window failed ($rc): $err")
+    }
+    if rc != BASALT_OK || dec_out.n_emitted <= 0i32 {
+        st.live_valid = false
+        let err = capi_last_err_str(st.tbl)
+        st.active = .Some(move fl)
+        return .Failed { message: "decode_window failed ($rc): $err" }
+    }
+
+    if checked {
+        let why = settle_window(mut st, mut fl, mut w, mut out_toks, mut dec_out)
+        // Row 0 is the token already sent: the engine keeps it even when nothing may follow it.
+        let commit_n = I32Cell { value: if why is .None { dec_out.n_emitted } else { 1i32 } }
+        let rc_ck = BasaltCapiIndirect.commit_kept(st.tbl.fp_commit_kept, U64Cell { value: st.sess_h }, commit_n, 1i32)
+        if !(why is .None) || rc_ck != BASALT_OK {
+            st.live_valid = false
+            let err: str = match why {
+                .Some(m) => m.clone()
+                .None => capi_last_err_str(st.tbl)
+            }
+            st.active = .Some(move fl)
+            return .Failed { message: "decode_window failed ($rc_ck): $err" }
+        }
+    }
+    finish_window(mut st, move fl, w, out_toks, dec_out, round_t0, false)
+}
+
+/// Whether no request can be taken now.
+priv fn no_seat(st: LiveState) -> bool {
+    if st.crowded { return true }
+    let running = others_running(st) + (if st.active is .Some(_) { 1u64 } else { 0u64 })
+    running >= st.seats.len()
+}
+
+/// Whether a window can share a weight read: not a draft tree, not under a mask the engine applies itself, and no reply
+/// that may read a forced opening behind it.
+priv fn shareable(fl: LiveFlight, w: WindowPlan) -> bool {
+    !w.is_tree && (w.checked || !w.has_grammar) && fl.forced_after_think.is_empty()
+}
+
+/// One step of the reply in the seat in use: a stretch of its prompt, or a window, which other replies' windows join.
+priv fn step_seat(mut st: LiveState) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let .Some(taken) = std.mem.take(mut st.active) else {
+        return .Failed { message: "no active generation flight" }
+    }
+    let fl = move taken
+    if fl.stalled_at == st.room_epoch + 1u64 && !fl.cancelled {
+        st.active = .Some(move fl)
+        return .Prefill { done_tokens: 0u32, total_tokens: 0u32 }
+    }
+
+    if fl.prompt.len() > 0u64 && !fl.cancelled {
+        let from: u64 = st.live_tokens.len()
+        let to: u64 = stride_end(stride_now(st), from, fl.prompt_end)
+        let t_read = std.perf.now_ns()
+        let rc = read_prompt(mut st, fl.prompt.view_of(), from, to, fl.prompt_end - from)
+        if rc != BASALT_OK {
+            let err = capi_last_err_str(st.tbl)
+            if rc == BASALT_ERR_REFUSED && st.seats.len() > 1u64 {
+                // Chunks read before the refusal may have moved the running state: the prompt starts over, on nothing.
+                close_read(mut st)
+                empty_seat(mut st)
+                st.active = .Some(move fl)
+                return wait_for_room(mut st, err)
+            }
+            fl.prompt = []
+            st.active = .Some(move fl)
+            return .Failed { message: err }
+        }
+        fl.prompt_ms += (std.perf.now_ns() - t_read).to_f64() / 1_000_000.0
+        if fl.completion_tokens == 0u32 { fl.decode_start_ns = std.perf.now_ns() }
+        if to >= fl.prompt_end { fl.prompt = [] }
+        let total = fl.prompt_tokens
+        st.active = .Some(move fl)
+        return .Prefill { done_tokens: to.to_u32(), total_tokens: total }
+    }
+
+    let others: u64 = if st.batch_rows > 0u64 { others_running(st) } else { 0u64 }
+    let cap: i32 = std.num.max(1u64, std.num.min(st.max_window.to_u64(), if others > 0u64 { st.batch_rows / (others + 1u64) } else { 32u64 })).to_i32()
+    if !plan_flight(mut st, mut fl, cap) {
+        let ev = std.mem.take(mut st.event)
+        st.active = .Some(move fl)
+        return ev ?? .Failed { message: "no step was planned" }
+    }
+    st.active = .Some(move fl)
+    if others > 0u64 && run_batch(mut st, cap) is .Some(ev) { return ev }
+    let .Some(alone) = std.mem.take(mut st.active) else {
+        return .Failed { message: "no active generation flight" }
+    }
+    let one = move alone
+    match std.mem.take(mut one.plan) {
+        .Some(w) => run_window(mut st, move one, move w)
+        .None => {
+            st.active = .Some(move one)
+            .Failed { message: "no step was planned" }
+        }
+    }
+}
+
+/// Gives `fl` a plan unless it has one. `false`: its reply is over, and `st.event` says how.
+priv fn plan_flight(mut st: LiveState, mut fl: LiveFlight, cap: i32) -> bool needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    if fl.plan is .Some(w) && !fl.cancelled && (w.win_t <= cap || w.is_tree) { return true }
+    fl.plan = .None
+    match plan_window(mut st, mut fl, cap) {
+        .Event(ev) => {
+            st.event = .Some(ev)
+            false
+        }
+        .Window(w) => {
+            fl.plan = .Some(w)
+            true
+        }
+    }
+}
+
+/// Runs the planned window of the seat in use together with those of every other reply that is ready for one, in one read
+/// of the weights. The others find their events when their turn comes. `.None`: nobody could join, or the engine had no
+/// memory for all of them; the plans stand.
+priv fn run_batch(mut st: LiveState, cap: i32) -> Option<basalt_blood.engine.StepEvent> needs { BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
+    let lead: u64 = st.seat
+    let who: Vec<u64> = []
+    let sessions: Vec<u64> = []
+    let tokens: Vec<i32> = []
+    let counts: Vec<i32> = []
+    let positions: Vec<i64> = []
+    let samplers: Vec<BasaltSamplerParams> = []
+    let drawn = true
+    let round_t0: u64 = std.perf.now_ns()
+    for i in 0u64..st.seats.len() {
+        let k: u64 = (lead + i) % st.seats.len()
+        if k != lead {
+            let ready: bool = match st.seats[k].active {
+                .Some(fl) => fl.prompt.len() == 0u64 && fl.stalled_at != st.room_epoch + 1u64 && st.seats[k].event is .None
+                .None => false
+            }
+            if !ready { continue }
+            select_seat(mut st, k)
+        }
+        let .Some(taken) = std.mem.take(mut st.active) else { continue }
+        let fl = move taken
+        let planned = plan_flight(mut st, mut fl, cap)
+        if planned && fl.plan is .Some(w) && shareable(fl, w) {
+            who.push(k)
+            sessions.push(st.sess_h)
+            for r in 0u64..w.win_t.to_u64() { tokens.push(w.in_toks[r]) }
+            counts.push(w.win_t)
+            positions.push(fl.pos)
+            samplers.push(fl.sampler.clone())
+            if w.win_t > 1i32 && (w.dec_flags & BASALT_DECODE_DRAWN_DRAFTS) == 0u32 { drawn = false }
+        }
+        st.active = .Some(move fl)
+    }
+    if who.len() < 2u64 || who[0u64] != lead {
+        select_seat(mut st, lead)
+        return .None
+    }
+
+    let n: i32 = who.len().to_i32()
+    let picks: Vec<i32> = Vec.filled<i32>(tokens.len(), 0i32)
+    let infos: Vec<BasaltDecodeOut> = []
+    for _ in 0u64..who.len() { infos.push(empty_decode_out()) }
+    // Drafts taken for the drafter's own only when all are: without the flag a draft stands if it is the token drawn, which
+    // holds for any draft.
+    let flags: u32 = BASALT_DECODE_DEFER_COMMIT | (if drawn { BASALT_DECODE_DRAWN_DRAFTS } else { 0u32 })
+    let rc = BasaltCapiIndirect.decode_batch(
+        st.tbl.fp_decode_batch, st.model_h, sessions.view_of(), tokens.view_of(), counts.view_of(), positions.view_of(),
+        samplers.view_of(), flags, n, mut picks.view_of_mut(), mut infos.view_of_mut(),
+    )
+    if rc == BASALT_ERR_REFUSED {
+        select_seat(mut st, lead)
+        return .None
+    }
+    if rc != BASALT_OK {
+        let err = capi_last_err_str(st.tbl)
+        return .Some(fail_batch(mut st, who.view_of(), "decode_batch failed ($rc): $err"))
+    }
+
+    let outs: Vec<[i32; 32]> = []
+    let kept: Vec<i32> = []
+    let whys: Vec<Option<str>> = []
+    let at: u64 = 0u64
+    for i in 0u64..who.len() {
+        select_seat(mut st, who[i])
+        let out: [i32; 32] = [0i32; 32]
+        for r in 0u64..counts[i].to_u64() { out[r] = picks[at + r] }
+        at += counts[i].to_u64()
+        let why: Option<str> = .Some("its window was lost")
+        if std.mem.take(mut st.active) is .Some(taken) {
+            let fl = move taken
+            if std.mem.take(mut fl.plan) is .Some(planned) {
+                let w = move planned
+                why = settle_window(mut st, mut fl, mut w, mut out, mut infos[i])
+                fl.plan = .Some(move w)
+            }
+            st.active = .Some(move fl)
+        }
+        outs.push(out)
+        // Row 0 is the token already sent: the engine keeps it even when nothing may follow it.
+        kept.push(if why is .None { infos[i].n_emitted } else { 1i32 })
+        whys.push(move why)
+    }
+    let rc_ck = BasaltCapiIndirect.commit_kept_all(st.tbl.fp_commit_kept, sessions.view_of(), kept.view_of(), n)
+    if rc_ck != BASALT_OK {
+        let err = capi_last_err_str(st.tbl)
+        return .Some(fail_batch(mut st, who.view_of(), "commit_kept failed ($rc_ck): $err"))
+    }
+
+    let first: Option<basalt_blood.engine.StepEvent> = .None
+    for i in 0u64..who.len() {
+        select_seat(mut st, who[i])
+        let .Some(taken) = std.mem.take(mut st.active) else { continue }
+        let fl = move taken
+        let planned = std.mem.take(mut fl.plan)
+        let ev: basalt_blood.engine.StepEvent = if whys[i] is .Some(why) {
+            st.live_valid = false
+            st.active = .Some(move fl)
+            .Failed { message: "decode_batch failed: $why" }
+        } else if planned is .Some(w) {
+            finish_window(mut st, move fl, w, outs[i], infos[i], round_t0, true)
+        } else {
+            st.active = .Some(move fl)
+            .Failed { message: "its window was lost" }
+        }
+        if i == 0u64 { first = .Some(ev) } else { st.event = .Some(ev) }
+    }
+    first
+}
+
+/// Ends every reply of a batch the engine lost. Returns the first one's event.
+priv fn fail_batch(mut st: LiveState, who: [u64], why: str) -> basalt_blood.engine.StepEvent needs { BasaltCapiIndirect } {
+    for i in 0u64..who.len() {
+        select_seat(mut st, who[i])
+        st.live_valid = false
+        if i > 0u64 { st.event = .Some(.Failed { message: why.clone() }) }
+    }
+    .Failed { message: why.clone() }
+}
+
 priv fn close_live_mutex(move st_mtx: std.sync.Mutex<LiveState>) needs { BasaltDlSys, BasaltCapiIndirect, basalt_blood.engine.BgGrammarSys } {
     let st = std.sync.Mutex.into_inner(move st_mtx)
     close_live_state(mut st)
@@ -1847,13 +2771,14 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 uses_control_marks: st.uses_control_marks,
                 hytk_suffix: st.hytk_suffix.clone(),
                 supports_logprobs: true,
+                seats: st.seats.len().to_u32(),
             }
         }
     }
 
     fn start(req: basalt_blood.engine.GenRequest) -> u64 fails { basalt_blood.engine.EngineError } {
         state.with { mut st =>
-            if st.active is .Some(_) {
+            if no_seat(st) {
                 fail basalt_blood.engine.EngineError { kind: .Busy, message: "session busy with active request" }
             }
 
@@ -1881,7 +2806,10 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
 
             // A capture cut short leaves the session inside its prefix, which is as good a start as any.
             st.capturing = false
-            close_read(mut st)
+            for k in 0u64..st.seats.len() {
+                if k != st.seat && st.seats[k].read_open && st.seats[k].active is .None { select_seat(mut st, k) }
+                if st.active is .None { close_read(mut st) }
+            }
             st.idle_ticks = 0u32
 
             // 2. Multi-turn KV + recurrent-state prefix reuse (live continuation or parked checkpoint)
@@ -1891,6 +2819,9 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
             if max_ctx > 0i64 && prefill_n.to_i64() > max_ctx {
                 fail basalt_blood.engine.EngineError { kind: .Internal, message: "prefill exceeds max_context" }
             }
+            select_seat(mut st, pick_seat(st, st.tok_scratch.view_of(), prefill_n))
+            st.seat_clock += 1u64
+            st.used_seq = st.seat_clock
             let live_match_len: u64 = if st.live_valid
                 && tokens_prefix_match(st.live_tokens.view_of(), st.tok_scratch.view_of(), prefill_n)
             {
@@ -1930,11 +2861,22 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
 
             // 3. Delta-prefill tokens[resume_pos..prefill_n), up to one stride here and the rest in `next_step`; the final
             // token stays as row 0 of the first decode_window.
-            let read_to: u64 = stride_end(st.prefill_stride, resume_pos, prefill_n)
+            let read_to: u64 = stride_end(stride_now(st), resume_pos, prefill_n)
             if read_to > resume_pos {
                 let toks = std.mem.take(mut st.tok_scratch)
                 let rc_pf = read_prompt(mut st, toks.view_of(), resume_pos, read_to, prefill_n - resume_pos)
                 st.tok_scratch = move toks
+                if rc_pf == BASALT_ERR_REFUSED && st.seats.len() > 1u64 {
+                    let err = capi_last_err_str(st.tbl)
+                    close_read(mut st)
+                    let freed = free_idle_seats(mut st)
+                    let _ = reset_session(mut st, 0u64)
+                    if freed || others_running(st) > 0u64 {
+                        st.crowded = !freed
+                        fail basalt_blood.engine.EngineError { kind: .Busy, message: err }
+                    }
+                    fail basalt_blood.engine.EngineError { kind: .Internal, message: err }
+                }
                 if rc_pf != BASALT_OK {
                     fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
                 }
@@ -2035,6 +2977,9 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 drafts_offered: 0u64,
                 drafts_accepted: 0u64,
                 draft_windows: 0u64,
+                plan: .None,
+                stalled_at: 0u64,
+                room_tries: 0u32,
             })
             fid
         }
@@ -2042,426 +2987,21 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
 
     fn next_step(handle: u64) -> basalt_blood.engine.StepEvent {
         state.with { mut st =>
-            let .Some(fl) = std.mem.take(mut st.active) else {
+            let .Some(k) = seat_of(st, handle) else {
                 return .Failed { message: "no active generation flight" }
             }
-            if fl.id != handle {
-                st.active = .Some(move fl)
-                return .Failed { message: "flight handle mismatch" }
-            }
-
-            if fl.prompt.len() > 0u64 && !fl.cancelled {
-                let from: u64 = st.live_tokens.len()
-                let to: u64 = stride_end(st.prefill_stride, from, fl.prompt_end)
-                let t_read = std.perf.now_ns()
-                if read_prompt(mut st, fl.prompt.view_of(), from, to, fl.prompt_end - from) != BASALT_OK {
-                    let err = capi_last_err_str(st.tbl)
-                    fl.prompt = []
-                    st.active = .Some(move fl)
-                    return .Failed { message: err }
-                }
-                fl.prompt_ms += (std.perf.now_ns() - t_read).to_f64() / 1_000_000.0
-                fl.decode_start_ns = std.perf.now_ns()
-                if to >= fl.prompt_end { fl.prompt = [] }
-                let total = fl.prompt_tokens
-                st.active = .Some(move fl)
-                return .Prefill { done_tokens: to.to_u32(), total_tokens: total }
-            }
-
-            // A reply that is over needs no drafts, but ones already launched have to land.
-            if fl.drafting is .Due && (fl.cancelled || fl.completion_tokens >= fl.max_tokens) { fl.drafting = .None }
-            land_drafts(mut st, mut fl)
-
-            let ctx_full: bool = st.desc.max_context > 0i64 && fl.pos >= st.desc.max_context
-            if fl.cancelled || fl.pending_eos || fl.completion_tokens >= fl.max_tokens || !fl.has_next_input || ctx_full {
-                let reason = if fl.cancelled || fl.pending_eos {
-                    "stop"
-                } else if fl.completion_tokens >= fl.max_tokens || ctx_full {
-                    "length"
-                } else {
-                    "stop"
-                }
-                // Parking copies the whole conversation to host memory; the reply's last bytes do not wait for it.
-                if !fl.cancelled && st.live_valid { st.park_due = true }
-                let res = build_done_event(st, fl, reason)
-                st.active = .Some(move fl)
-                return res
-            }
-
-            let has_grammar: bool = fl.grammar_sess is .Some(_)
-            // Under a grammar every pick is checked before the window is committed, so drafts are as safe as without one.
-            let checked: bool = has_grammar && st.grammar_spec && fl.mask_buf.len() > 0u64
-            let can_spec: bool = (!has_grammar || checked) && st.max_window > 1i32
-            let can_neural_draft: bool = can_spec
-                && st.tbl.fp_session_draft_begin != 0u64
-                && st.tbl.fp_session_draft_end != 0u64
-
-            // Select verify window width T: DFlash2 neural drafts vs SuffixDrafter prompt lookup
-            // Reuse the suffix proposal cached at the end of the previous window when available.
-            let sfx_buf: [i32; 32] = fl.sfx_ids
-            let from_sfx: bool = false
-            let sfx_match: i32 = 0i32
-            let win_t: i32 = 1i32
-            if can_spec && !fl.first_window {
-                let max_dr: i32 = st.max_window - 1i32
-                let is_tree: bool = fl.n_draft > 0i32 && fl.draft_conf[0u64] > 1.5f32
-                let sfx_k: i32 = if fl.sfx_cached {
-                    sfx_match = fl.sfx_match
-                    fl.sfx_k
-                } else {
-                    let k = st.sfx.propose(max_dr, mut sfx_buf)
-                    sfx_match = st.sfx.last_match
-                    k
-                }
-                fl.sfx_cached = false
-                let allow_override: bool = sfx_match >= basalt_blood.engine.SUFFIX_LONG_ORDER
-                    && (is_tree || fl.n_draft == 0i32 || fl.draft_conf[0u64] < 0.85f32)
-                let usable_sfx: bool = sfx_k > 0i32
-                    && (fl.n_draft == 0i32 || sfx_buf[0u64] == fl.draft_ids[0u64] || allow_override)
-                if usable_sfx {
-                    let pick = st.draft_policy.choose_window(fl.draft_conf, fl.n_draft, sfx_k, sfx_match)
-                    if pick.lookup {
-                        from_sfx = true
-                        win_t = pick.t
-                    } else if is_tree {
-                        win_t = fl.n_draft + 1i32
-                    } else {
-                        win_t = pick.t
-                    }
-                } else if fl.n_draft > 0i32 {
-                    win_t = if is_tree {
-                        fl.n_draft + 1i32
-                    } else {
-                        st.draft_policy.window(fl.draft_conf, fl.n_draft)
-                    }
-                }
-            }
-            if win_t > st.max_window { win_t = st.max_window }
-            if win_t > 32i32 { win_t = 32i32 }
-            let rem_tokens: i64 = (fl.max_tokens - fl.completion_tokens).to_i64()
-            if rem_tokens < win_t.to_i64() { win_t = if rem_tokens > 1i64 { rem_tokens.to_i32() } else { 1i32 } }
-            if st.desc.max_context > 0i64 {
-                let rem_ctx: i64 = st.desc.max_context - fl.pos
-                if rem_ctx < win_t.to_i64() { win_t = if rem_ctx > 1i64 { rem_ctx.to_i32() } else { 1i32 } }
-            }
-            if win_t < 1i32 { win_t = 1i32 }
-            if win_t <= 1i32 { from_sfx = false }
-
-            // An engine without the deferred commit takes the mask up front, one row at a time.
-            if !checked && fl.grammar_sess is .Some(gs) && st.tbl.fp_session_set_grammar_mask != 0u64 && fl.mask_buf.len() > 0u64 {
-                if gs.fill_bitmask(mut fl.mask_buf.view_of_mut()) {
-                    let _ = BasaltCapiIndirect.session_set_grammar_mask(
-                        st.tbl.fp_session_set_grammar_mask,
-                        st.sess_h,
-                        fl.mask_buf,
-                        fl.mask_buf.len(),
-                    )
-                }
-            }
-
-            let in_toks: [i32; 32] = [0i32; 32]
-            let out_toks: [i32; 32] = [0i32; 32]
-            in_toks[0u64] = fl.next_input_token
-            let n_dr_used: u64 = if win_t > 1i32 { (win_t - 1i32).to_u64() } else { 0u64 }
-            for i in 0u64..n_dr_used {
-                in_toks[i + 1u64] = if from_sfx { sfx_buf[i] } else { fl.draft_ids[i] }
-            }
-            // When forcing a tool call after `</think>`, clamp `win_t` so `</think>` never sits before
-            // the final emitted row (mathematically guaranteeing zero speculative overshoot past `</think>`).
-            if !fl.forced_after_think.is_empty() && st.tok_think_close >= 0i32 && win_t > 1i32 {
-                for i in 1u64..win_t.to_u64() {
-                    if in_toks[i] == st.tok_think_close {
-                        win_t = i.to_i32()
-                        if win_t <= 1i32 { from_sfx = false }
-                        break
-                    }
-                }
-            }
-
-            // Rows behind a draft the grammar would refuse are wasted. A tree's nodes are no sequence and stay whole.
-            let is_tree_win: bool = win_t > 1i32 && !from_sfx && fl.draft_conf[0u64] > 1.5f32
-            let grammar_cut = false
-            if checked && win_t > 1i32 && !is_tree_win && fl.grammar_sess is .Some(gs) {
-                let keep: i32 = gs.allowed_prefix(in_toks[1u64..win_t.to_u64()]).to_i32() + 1i32
-                if keep < win_t {
-                    win_t = keep
-                    grammar_cut = true
-                    if win_t <= 1i32 { from_sfx = false }
-                }
-            }
-
-            let dec_flags: u32 = if checked { BASALT_DECODE_DEFER_COMMIT } else { 0u32 }
-            if !fl.first_window && fl.completion_tokens == 1u32 {
-                dec_flags = dec_flags | BASALT_DECODE_FIRST_CONT
-            }
-            if win_t > 1i32 && !from_sfx {
-                dec_flags = dec_flags | BASALT_DECODE_DRAWN_DRAFTS
-            }
-
-            let round_t0: u64 = std.perf.now_ns()
-            let dec_out = empty_decode_out()
-            let want_lp: bool = fl.top_logprobs >= 0i32 && fl.logprob_buf.len() >= win_t.to_u64()
-            let rc = if want_lp && !checked {
-                BasaltCapiIndirect.decode_window_lp(
-                    st.tbl.fp_decode_window,
-                    st.sess_h,
-                    in_toks,
-                    win_t,
-                    fl.pos,
-                    fl.sampler,
-                    dec_flags,
-                    mut out_toks,
-                    fl.top_logprobs,
-                    mut fl.logprob_buf.view_of_mut(),
-                    mut dec_out,
-                )
-            } else {
-                BasaltCapiIndirect.decode_window(
-                    st.tbl.fp_decode_window,
-                    st.sess_h,
-                    in_toks,
-                    win_t,
-                    fl.pos,
-                    fl.sampler,
-                    dec_flags,
-                    mut out_toks,
-                    -1i32,
-                    0u64,
-                    mut dec_out,
-                )
-            }
-            if rc != BASALT_OK || dec_out.n_emitted <= 0i32 {
-                st.live_valid = false
-                let err = capi_last_err_str(st.tbl)
-                st.active = .Some(move fl)
-                return .Failed { message: "decode_window failed ($rc): $err" }
-            }
-
-            if checked && fl.grammar_sess is .Some(gs) {
-                let greedy: bool = (fl.sampler.flags & BASALT_SAMPLE_GREEDY) != 0u32
-                let linear: bool = dec_out.tree_accepted < 0i32 && ((dec_flags & BASALT_DECODE_DRAWN_DRAFTS) == 0u32 || greedy)
-                let acc: i32 = std.num.min(dec_out.n_accepted, win_t - 1i32)
-                let kept: u64 = settle_grammar_window(mut st, mut fl, gs, in_toks, mut out_toks, win_t, acc, linear, mut grammar_cut)
-                let lp_rc: i32 = if want_lp && kept > 0u64 {
-                    BasaltCapiIndirect.session_row_logprobs(
-                        st.tbl.fp_session_row_logprobs,
-                        st.sess_h,
-                        0i32,
-                        kept.to_i32(),
-                        out_toks,
-                        fl.top_logprobs,
-                        mut fl.logprob_buf.view_of_mut(),
-                    )
-                } else {
-                    BASALT_OK
-                }
-                let err: str = if kept == 0u64 || lp_rc != BASALT_OK { capi_last_err_str(st.tbl) } else { "" }
-                // Row 0 is the token already sent: the engine keeps it even when nothing may follow it.
-                let commit_n = I32Cell { value: if kept > 0u64 { kept.to_i32() } else { 1i32 } }
-                let rc_ck = BasaltCapiIndirect.commit_kept(st.tbl.fp_commit_kept, U64Cell { value: st.sess_h }, commit_n, 1i32)
-                if kept == 0u64 || lp_rc != BASALT_OK || rc_ck != BASALT_OK {
-                    st.live_valid = false
-                    let why = if err.is_empty() { capi_last_err_str(st.tbl) } else { err }
-                    st.active = .Some(move fl)
-                    return .Failed { message: "decode_window failed ($rc_ck): $why" }
-                }
-                dec_out.n_emitted = kept.to_i32()
-                dec_out.n_accepted = kept.to_i32() - 1i32
-            }
-
-            let n_emitted: i32 = if dec_out.n_emitted > win_t { win_t } else { dec_out.n_emitted }
-            let n_emit_u64: u64 = n_emitted.to_u64()
-            // Keep st.live_tokens bit-exact with basalt_capi.cpp update_session_history_after_commit
-            if st.live_valid {
-                st.live_tokens.push(in_toks[0u64])
-                for i in 1u64..n_emit_u64 {
-                    st.live_tokens.push(out_toks[i - 1u64])
-                }
-            }
-            fl.pos += n_emitted.to_i64()
-            fl.sampler.counter += n_emit_u64
-            fl.draft_windows += 1u64
-            if win_t > 1i32 {
-                fl.drafts_offered += (win_t - 1i32).to_u64()
-                if dec_out.n_accepted > 0i32 {
-                    fl.drafts_accepted += dec_out.n_accepted.to_u64()
-                }
-            }
-
-            // Batch-detokenize ALL verified non-EOS tokens of this window into one SSE delta!
-            let emit_count: u32 = 0u32
-            let last_emitted: i32 = 0i32
-            let hit_eos: bool = false
-            for i in 0u64..n_emit_u64 {
-                let tok = out_toks[i]
-                if is_stop_token(st, tok) {
-                    hit_eos = true
-                    fl.pending_eos = true
-                    fl.has_next_input = false
-                    break
-                }
-                st.sfx.append_one(tok)
-                append_detok_bytes(mut st, mut fl, tok)
-                emit_count += 1u32
-                last_emitted = tok
-                if fl.completion_tokens + emit_count >= fl.max_tokens {
-                    fl.has_next_input = false
-                    break
-                }
-            }
-            fl.completion_tokens += emit_count
-
-            if has_grammar && !checked && !hit_eos && emit_count > 0u32 {
-                if fl.grammar_sess is .Some(gs) {
-                    let _ = gs.accept_token(last_emitted)
-                }
-            }
-
-            // Save confidences of the window that just ran before launching next draft block
-            let prev_conf: [f32; 32] = fl.draft_conf
-            let was_first: bool = fl.first_window
-            let was_drafter_before: bool = fl.drafter_before
-            fl.n_draft = 0i32
-
-            let can_continue: bool = !hit_eos
-                && fl.has_next_input
-                && (st.desc.max_context <= 0i64 || fl.pos < st.desc.max_context)
-            // If `tool_choice` forced a call after thinking and `</think>` just landed as the final token,
-            // prefill `[</think>, <tool_call>\n, <function=NAME>\n...]` seamlessly into the live session!
-            let injected_forced: bool = false
-            if can_continue
-                && !fl.forced_after_think.is_empty()
-                && st.tok_think_close >= 0i32
-                && emit_count > 0u32
-                && last_emitted == st.tok_think_close
-            {
-                let forced_str = fl.forced_after_think.clone()
-                fl.forced_after_think = ""
-                let inj: Vec<i32> = Vec.with_capacity<i32>(16u64)
-                inj.push(st.tok_think_close)
-                if forced_str.starts_with("<tool_call>\n") {
-                    let _ = tokenize_append(st.tbl, st.model_h, b"<tool_call>\n", true, mut st.seg_buf, mut inj)
-                    if forced_str.len() > 12u64 {
-                        let fb: [u8] = forced_str
-                        let _ = tokenize_append(st.tbl, st.model_h, fb[12u64..fb.len()], false, mut st.seg_buf, mut inj)
-                    }
-                } else {
-                    let fb: [u8] = forced_str
-                    let _ = tokenize_append(st.tbl, st.model_h, fb, true, mut st.seg_buf, mut inj)
-                }
-                if inj.len() >= 2u64 && (st.desc.max_context <= 0i64 || fl.pos + inj.len().to_i64() <= st.desc.max_context) {
-                    let pf_cnt: u64 = inj.len() - 1u64
-                    let popts = BasaltPrefillOpts {
-                        struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
-                        flags: 0u32,
-                        total_tokens: pf_cnt.to_i32(),
-                        reserved0: 0i32,
-                        rows_after: -1i64,
-                    }
-                    let cancel = I32Cell { value: 0i32 }
-                    let processed = I32Cell { value: 0i32 }
-                    let rc_inj = BasaltCapiIndirect.prefill_chunk(
-                        st.tbl.fp_prefill_chunk,
-                        st.sess_h,
-                        inj.view_of()[0u64..pf_cnt],
-                        pf_cnt.to_i32(),
-                        fl.pos,
-                        popts,
-                        0u64,
-                        0u64,
-                        mut cancel,
-                        mut processed,
-                    )
-                    if rc_inj == BASALT_OK {
-                        if st.live_valid {
-                            for j in 0u64..pf_cnt { st.live_tokens.push(inj[j]) }
-                        }
-                        fl.pos += pf_cnt.to_i64()
-                        fl.next_input_token = inj[pf_cnt]
-                        for j in 1u64..inj.len() {
-                            st.sfx.append_one(inj[j])
-                            append_detok_bytes(mut st, mut fl, inj[j])
-                        }
-                        injected_forced = true
-                    }
-                }
-            }
-            if can_continue && !injected_forced {
-                let anchor: i32 = out_toks[n_emit_u64 - 1u64]
-                fl.next_input_token = anchor
-                if can_neural_draft {
-                    let max_dr: i32 = st.max_window - 1i32
-                    // Compute suffix lookup once and cache it on `fl` for the next window's verify decision.
-                    let pre_k: i32 = st.sfx.propose(max_dr, mut fl.sfx_ids)
-                    let pre_match: i32 = st.sfx.last_match
-                    fl.sfx_k = pre_k
-                    fl.sfx_match = pre_match
-                    fl.sfx_cached = true
-                    // The grammar may prune any lookup, and a launch is what leaves drafts behind it then.
-                    let skip_for_sfx: bool = !has_grammar && basalt_blood.engine.suffix_replaces_launch(
-                        pre_match,
-                        pre_k,
-                        st.max_window,
-                        st.draft_policy.lookup_rate(pre_match) >= 0.90,
-                    )
-                    if !skip_for_sfx && st.draft_policy.draft_next() {
-                        // This window's tokens go to the client while the drafter runs. Where the launch itself waits for
-                        // the drafts, it is put off to the next step, or the tokens would wait for it too.
-                        if st.launch_min_ns > DRAFT_BLOCKING_NS { fl.drafting = .Due } else { launch_drafts(mut st, mut fl) }
-                    }
-                }
-            }
-
-            if !was_first {
-                let wall_ms: f64 = (std.perf.now_ns() - round_t0).to_f64() / 1_000_000.0
-                fl.note = RoundNote {
-                    open: true,
-                    from_sfx,
-                    grammar_cut,
-                    win_t,
-                    n_accepted: dec_out.n_accepted,
-                    n_emitted,
-                    sfx_match,
-                    drafter_before: was_drafter_before,
-                    cold: (dec_out.flags & BASALT_DECODE_OUT_COLD) != 0u32,
-                    ms: if wall_ms > dec_out.capture_ms { wall_ms - dec_out.capture_ms } else { 0.0 },
-                    conf: prev_conf,
-                }
-            }
-
-            fl.first_window = false
-
-            if emit_count > 0u32 {
-                let piece = drain_utf8_carry(mut fl)
-                let lp_json: str = if want_lp {
-                    format_logprob_entries_json(mut st, fl.logprob_buf.view_of(), emit_count.to_u64())
-                } else {
-                    ""
-                }
-                let d_len: u32 = if win_t > 0i32 { win_t.to_u32() } else { 1u32 }
-                let d_off = fl.drafts_offered
-                let d_acc = fl.drafts_accepted
-                st.active = .Some(move fl)
-                return .Token {
-                    token_id: last_emitted,
-                    text: piece,
-                    token_count: emit_count,
-                    draft_len: d_len,
-                    drafts_offered: d_off,
-                    drafts_accepted: d_acc,
-                    logprobs_json: lp_json,
-                }
-            }
-
-            if st.live_valid { st.park_due = true }
-            let res = build_done_event(st, fl, "stop")
-            st.active = .Some(move fl)
-            res
+            // What another reply's step already made for this one needs no engine.
+            let made = if k == st.seat { std.mem.take(mut st.event) } else { std.mem.take(mut st.seats[k].event) }
+            if made is .Some(ev) { return ev }
+            select_seat(mut st, k)
+            step_seat(mut st)
         }
     }
 
     fn cancel(handle: u64) {
         state.with { mut st =>
+            if seat_of(st, handle) is .Some(k) { select_seat(mut st, k) }
+            st.event = .None
             if st.active is .Some(fl) && fl.id == handle {
                 if std.mem.take(mut st.active) is .Some(f) {
                     let f2 = LiveFlight { cancelled: true, ..f }
@@ -2473,6 +3013,11 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
 
     fn release(handle: u64) {
         state.with { mut st =>
+            let .Some(k) = seat_of(st, handle) else { return }
+            select_seat(mut st, k)
+            st.event = .None
+            st.room_epoch += 1u64
+            st.crowded = false
             if st.active is .Some(fl) && fl.id == handle {
                 if std.mem.take(mut st.active) is .Some(f) {
                     let done = f
@@ -2497,7 +3042,7 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
     }
 
     fn busy() -> bool {
-        state.with { st => st.active is .Some(_) }
+        state.with { st => no_seat(st) }
     }
 
     fn idle() {
