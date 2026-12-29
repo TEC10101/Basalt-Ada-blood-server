@@ -1537,12 +1537,14 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
             } else if live_match_len > 0u64 {
                 resume_pos = live_match_len
             } else {
-                let rc_rst = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h)
-                if rc_rst != BASALT_OK {
-                    st.live_valid = false
-                    fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                if st.live_valid || st.live_tokens.len() > 0u64 {
+                    let rc_rst = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h)
+                    if rc_rst != BASALT_OK {
+                        st.live_valid = false
+                        fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                    }
+                    st.live_tokens.clear()
                 }
-                st.live_tokens.clear()
                 st.live_valid = true
                 resume_pos = 0u64
             }
@@ -1578,7 +1580,6 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 for j in resume_pos..prefill_n {
                     st.live_tokens.push(st.tok_scratch[j])
                 }
-                maybe_park_checkpoint(mut st)
             } else if resume_pos > 0u64 {
                 let popts = BasaltPrefillOpts {
                     struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
