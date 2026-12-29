@@ -754,3 +754,12 @@ test "Prefixed OpenAI and fast-path Anthropic SSE delta writers allocate zero he
     let total = run_zero_alloc_sse_writers(prefix.view_of(), mut out_pref)
     assert total > 0u64
 }
+
+test "OpenAI chat parsing keeps first-entry-wins, escaped keys, and nulls with options read apart from messages" {
+    let body = "{\"mess\\u0061ges\":[{\"role\":\"user\",\"content\":\"one\",\"content\":\"two\",\"reasoning_content\":null,\"reasoning\":\"why\"}],\"messages\":[],\"model\":\"m1\",\"model\":\"m2\",\"tools\":null,\"stream\":null,\"max_tokens\":7}"
+    let req = parse_openai_chat_ex(body, "def", .Qwen4, "", "2026-01-01") catch { ApiError { .. } => { assert false; return } }
+    assert req.model == "m1"
+    assert !req.stream && !req.parse_tools
+    assert req.gen.sampling.max_tokens == 7u32
+    assert req.gen.prompt.contains("one") && !req.gen.prompt.contains("two")
+}

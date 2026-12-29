@@ -25,3 +25,21 @@ test "process RSS and hardware telemetry helper return valid Windows metrics" {
         assert raw.cpu_threads > 0u32
     }
 }
+
+test "prompt strides end on absolute multiples and finish the prompt" {
+    assert stride_end(0u64, 0u64, 100_000u64) == 100_000u64
+    assert stride_end(8192u64, 0u64, 8192u64) == 8192u64
+    assert stride_end(8192u64, 0u64, 20_000u64) == 8192u64
+    // A resumed read rejoins the grid instead of shifting it.
+    assert stride_end(8192u64, 5_000u64, 20_000u64) == 8192u64
+    assert stride_end(8192u64, 8192u64, 20_000u64) == 16_384u64
+    assert stride_end(8192u64, 16_384u64, 20_000u64) == 20_000u64
+}
+
+test "common_prefix_len stops at the first difference and at its limit" {
+    let a: [i32; 5] = [1i32, 2i32, 3i32, 4i32, 5i32]
+    let b: [i32; 4] = [1i32, 2i32, 3i32, 9i32]
+    assert common_prefix_len(a, b, 100u64) == 3u64
+    assert common_prefix_len(a, b, 2u64) == 2u64
+    assert common_prefix_len(a, [], 100u64) == 0u64
+}

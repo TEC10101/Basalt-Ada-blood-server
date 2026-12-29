@@ -63,3 +63,24 @@ test "pkg/grammar compiles JSON Schema and produces valid token bitmask" {
         assert gs.accept_token(0i32)
     }
 }
+
+test "GrammarSession checks draft tokens without moving and accepts picks by moving" {
+    provide { std.Unsafe } { provide { BgGrammarSys } {
+        let toks: [str; 5] = ["<eos>", "a", "b", "c", "ab"]
+        let stops: [u32; 1] = [0u32]
+        let vh = build_grammar_vocab(toks, stops)
+        assert vh != 0u64
+        defer free_grammar_vocab(vh)
+        let .Some(gs) = GrammarSession.compile(vh, .Regex { pattern: "^(a|b)*c$" }) else { assert false; return }
+        defer gs.close()
+        let draft: [i32; 4] = [1i32, 4i32, 3i32, 1i32]
+        assert gs.allowed_prefix(draft) == 3u64
+        assert gs.allowed_prefix(draft) == 3u64
+        assert gs.accept_prefix(draft[0u64..2u64]) == 2u64
+        // After "aab", "c" ends the text and only <eos> may follow it (bits past the 5-token vocab mean nothing).
+        let mask: [u32; 1] = [0u32]
+        assert gs.accept_prefix([3i32, 1i32]) == 1u64
+        assert gs.fill_bitmask(mut mask) && (mask[0u64] & 31u32) == 1u32
+        assert gs.accept_prefix([]) == 0u64
+    } }
+}

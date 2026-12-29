@@ -225,15 +225,18 @@ pub fn ServerRuntime.attach_wake(rt: ServerRuntime, move handle: http.ServerHand
 /// hold a reply's first tokens until hundreds of windows had run, with every other request waiting behind them. `.Wait`
 /// flushes and yields; the wake brings the reactor straight back instead of at its next tick.
 priv fn yield_pull(rt: ServerRuntime) -> http.PullStep {
-    let live = std.sync.Shared.with_mutex(rt.inner) { st =>
-        if st.wake is .Some(h) {
-            h.wake()
-            true
-        } else {
-            false
-        }
+    // Signaled outside the lock, as `ServerHandle.wake` asks.
+    let handle: Option<http.ServerHandle> = std.sync.Shared.with_mutex(rt.inner) { st =>
+        if st.wake is .Some(h) { .Some(h.share()) } else { .None }
     }
-    if live { .Wait } else { .More }
+    match move handle {
+        .Some(h) => {
+            h.wake()
+            http.ServerHandle.release(move h)
+            .Wait
+        }
+        .None => .More
+    }
 }
 
 /// Appends an informational line to the server's in-memory log ring (shown in Console Logs & footer ticker).

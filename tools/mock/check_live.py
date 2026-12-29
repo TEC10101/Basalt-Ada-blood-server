@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""CPU-only check of the live engine path, against mock_capi. Uses port 8089 only.
+
+    check_live.py --exe NEW --capi MOCK_LIB [--base OLD]
+
+Streams a reply and reports when its tokens reach the client. With --base, also requires NEW and OLD to produce the
+same greedy replies (text, finish reason, tool calls, logprobs) for plain, structured, and multi-turn requests.
+"""
+import argparse, http.client, json, os, socket, subprocess, sys, tempfile, time
+
+PORT = 8089
+SCHEMA = {"type": "object", "required": ["name", "count"], "properties": {
+    "name": {"type": "string"}, "count": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}},
+    "nested": {"type": "object", "properties": {"ok": {"type": "boolean"}, "ratio": {"type": "number"}}}, "note": {"type": "string"}}}
+JSON_SCHEMA = {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA}}
+MODES = {"blocking drafts": {}, "async drafts": {"MOCK_DRAFT_ASYNC": "1"}, "tree drafts": {"MOCK_DRAFT_ASYNC": "1", "MOCK_DRAFT_TREE": "1"},
+         "window 1": {"MOCK_WINDOW": "1"}, "window 16, noisy": {"MOCK_WINDOW": "16", "MOCK_NOISE": "25"}}
+
+
+class Server:
+    def __init__(self, exe, capi, env):
+        self.dir = tempfile.TemporaryDirectory()
+        model = os.path.join(self.dir.name, "mock.basalt")
+        open(model, "wb").write(bytes(64))
+        self.log = open(os.path.join(self.dir.name, "log"), "w+")
+        self.p = subprocess.Popen([os.path.abspath(exe), "--model", model, "--capi-dll", os.path.abspath(capi), "--port", str(PORT)],
+                                  stderr=self.log, env=dict(os.environ, **env))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", PORT), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise SystemExit("the server did not start")
+
+    def close(self):
+        self.p.terminate()
+        self.p.wait()
+        self.log.seek(0)
+        bad = self.log.read().count("contract violation")
+        self.log.close()
+        self.dir.cleanup()
+        return bad
+
+
+def ask(body):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    c.request("POST", "/v1/chat/completions", json.dumps(dict(body, temperature=0)))
+    j = json.loads(c.getresponse().read())
+    c.close()
+    if "choices" not in j:
+        return j
+    x = j["choices"][0]
+    return x["message"], x["finish_reason"], x.get("logprobs")
+
+
+def replies():
+    user = lambda t: [{"role": "user", "content": t}]
+    out = [ask({"messages": user("hello"), "max_tokens": n}) for n in (1, 2, 7, 40, 600)]
+    for n in (1, 5, 33, 400):
+        for rf in ({"type": "json_object"}, JSON_SCHEMA):
+            out.append(ask({"messages": user("give json"), "max_tokens": n, "response_format": rf, "reasoning_effort": "none"}))
+    out.append(ask({"messages": user("json"), "max_tokens": 50, "response_format": JSON_SCHEMA, "reasoning_effort": "none", "logprobs": True, "top_logprobs": 2}))
+    out.append(ask({"messages": user("x" * 20000), "max_tokens": 20}))
+    system = [{"role": "system", "content": "You are an agent. " * 60}]
+    chats = [list(system) for _ in range(3)]
+    for k in (0, 0, 1, 0, 2, 1, 0):
+        chats[k] += user("turn %d" % len(chats[k]))
+        r = ask({"messages": chats[k], "max_tokens": 80})
+        out.append(r)
+        chats[k].append({"role": "assistant", "content": r[0]["content"] or "", "reasoning_content": r[0].get("reasoning_content") or ""})
+    return out
+
+
+def first_token_ms(exe, capi):
+    s = Server(exe, capi, {"MOCK_DECODE_US": "8000", "MOCK_DRAFT_US": "3000"})
+    body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "temperature": 0, "max_tokens": 200, "stream": True}).encode()
+    c = socket.create_connection(("127.0.0.1", PORT))
+    t0 = time.perf_counter()
+    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    first, reads = None, 0
+    while True:
+        x = c.recv(65536)
+        if not x:
+            break
+        reads += 1
+        if first is None and b'content":"' in x.replace(b'"content":""', b""):
+            first = (time.perf_counter() - t0) * 1e3
+    total = (time.perf_counter() - t0) * 1e3
+    c.close()
+    s.close()
+    return first, total, reads
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--exe", required=True)
+    a.add_argument("--capi", required=True)
+    a.add_argument("--base")
+    a = a.parse_args()
+    bad = 0
+    first, total, reads = first_token_ms(a.exe, a.capi)
+    print(f"stream: first token {first:.1f} ms, end {total:.1f} ms, {reads} socket reads")
+    if first > total / 4:
+        print("FAIL: tokens are held back, or the reactor wake is slow")
+        bad += 1
+    for name, env in MODES.items():
+        got = []
+        for exe in ([a.base] if a.base else []) + [a.exe]:
+            s = Server(exe, a.capi, env)
+            got.append(replies())
+            v = s.close()
+            if v and exe == a.exe:
+                print(f"FAIL: {v} engine contract violations ({name})")
+                bad += 1
+        diff = sum(x != y for x, y in zip(got[0], got[-1]))
+        print(f"{name}: {len(got[-1])} replies, {diff} differ from base" if a.base else f"{name}: {len(got[-1])} replies")
+        bad += diff
+    print("ok" if not bad else f"{bad} problems")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

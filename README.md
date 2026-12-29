@@ -27,7 +27,9 @@ A native, Python-free OpenAI- and Anthropic-compatible LLM inference server writ
   - **Multi-turn KV + recurrent-state prefix caching** (live continuation + 6-slot LRU parked session cache), reported accurately in `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`.
   - **Window-batched SSE emission** combining all verified tokens from a speculative decode window into a single SSE event.
   - **Pinned resident CPU experts** (`--resident-experts`) and elastic KV paging for 16 GiB Ada cards.
-- **Structured Outputs:** Constrained JSON object, JSON Schema, and EBNF decoding via Blood's native `grammar` package.
+- **Structured Outputs:** Constrained JSON object, JSON Schema, and EBNF decoding via Blood's native `grammar` package, with DFlash2 and SuffixDrafter speculation kept on (`--no-grammar-spec` turns it off).
+- **Shared-Prefix Capture:** when two conversations start with the same prompt prefix (one system prompt and tool list, or a branch), it is read again and parked while the server is idle, so the next one starts from it (`--no-prefix-capture`).
+- **Cancelable Prompt Reads:** long prompts are read `--prefill-stride` tokens at a time (default 8,192), so a client that disconnects ends the read and other requests are served in between.
 - **Built-In Web UI & Hardware Telemetry:** Serves Basalt-Ada's `serve/web` frontend (`/`, `/api-monitor`, `/api/state/stream`, `/api/monitor`, `/api/logs`) with live GPU/VRAM/CPU/RAM telemetry via NVML (`c_src/platform_dl.c`).
 - **Deterministic Simulation Mode (`--sim`):** Runs the complete HTTP/SSE server and test suite with an in-memory `Engine.Sim` layer and zero GPU required.
 
@@ -109,7 +111,28 @@ Measured on **Ryzen 9 9950X3D (Windows 11 x64)** with zero GPU load (`--bench-lo
 | Release binary size (`basalt-blood.exe`) | `3,847,680 B` | **`3,660,288 B`** | **`-187.4 KB`** (`-4.9%`) |
 | Idle process RSS (`--bench-loopback`) | `4,008 KiB` | **`3,988 KiB`** | `~3.9 MiB` |
 
-Key runtime wins behind these numbers: SIMD `find_byte` zero-copy fast paths across all 10 dialect parsers and `StopMatcher`, pre-formatted per-stream OpenAI SSE chunk prefixes, boxed `DialectOutputParser` / `ActiveFlight` to eliminate struct-copy traffic, in-place `ui_note_tokens` and coalesced pull-loop mutex locking, cached static model metadata & subscriber-gated `Engine.info()` (removing per-request CUDA VRAM / OS RSS syscalls when no Web UI is open), in-place segment tokenization, cross-window `SuffixDrafter` proposal caching, and zero-clone index-sorted JSON schema formatting.
+### 4. Live Path Without a GPU (`tools/mock`)
+
+Measured on a 2-vCPU Linux VM (Blood `0.0.25`), previous build vs. this one. The mock engine's times are assumptions (12 ms per one-row window, 3 ms per draft block, 5,000 tok/s prefill), so read the ratios as what the host does with such an engine, not as RTX 4080 results.
+
+| Workload | Before | After |
+|---|---:|---:|
+| First token on the wire, 200-token stream (8 ms windows) | `588 ms` (whole reply in one write) | **`8.2 ms`** |
+| `/health` while a stream runs | until the reply ends | **`38 ms`** |
+| JSON Schema output, linear drafts | `82 tok/s` | **`177 tok/s`** |
+| JSON Schema output, tree drafts | `82 tok/s` | **`149 tok/s`** |
+| Third chat on a shared 6K-token prefix, TTFT | `1,346 ms` | **`39 ms`** |
+| Request behind a client that left a 60K-token prompt, TTFT | `11.3 s` | **`0.67 s`** |
+
+| Host CPU benchmark (`blood bench`) | Before | After |
+|---|---:|---:|
+| `SuffixDrafter.sync`, 128K history (over 65,536 distinct n-grams) | `2,998 ms` | **`8.8 ms`** |
+| Append + propose on that history | `184 µs` | **`0.19 µs`** |
+| Parse + template, 512 KB chat body | `4.98 ms` | **`1.09 ms`** |
+
+`tools/build-next.ps1` builds `basalt-blood-next.exe` and runs the whole CPU-only gate, including these live-path checks, on port 8089.
+
+Key runtime wins behind the release-build numbers: SIMD `find_byte` zero-copy fast paths across all 10 dialect parsers and `StopMatcher`, pre-formatted per-stream OpenAI SSE chunk prefixes, boxed `DialectOutputParser` / `ActiveFlight` to eliminate struct-copy traffic, in-place `ui_note_tokens` and coalesced pull-loop mutex locking, cached static model metadata & subscriber-gated `Engine.info()` (removing per-request CUDA VRAM / OS RSS syscalls when no Web UI is open), in-place segment tokenization, cross-window `SuffixDrafter` proposal caching, and zero-clone index-sorted JSON schema formatting.
 
 ---
 
@@ -123,6 +146,10 @@ Key runtime wins behind these numbers: SIMD `find_byte` zero-copy fast paths acr
 ├── run-blood-server.ps1          # PowerShell launcher for Windows x64
 ├── c_src/
 │   └── platform_dl.c             # Minimal C shim: dlopen/dlsym, RSS, DLL dir, live NVML telemetry
+├── docs/multi-slot-batching.md   # Continuous batching: scope and proposal
+├── tools/
+│   ├── build-next.ps1            # Staged build + CPU-only gate
+│   └── mock/                     # Deterministic basalt_capi stand-in and live-path check
 ├── ffi/
 │   ├── basalt_capi.blood         # Dynamic basalt_capi.dll loader, KV prefix cache, DFlash2/SuffixDrafter loop
 │   └── basalt_capi_tests.blood
