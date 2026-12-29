@@ -6,7 +6,7 @@
 Streams a reply and reports when its tokens reach the client. With --base, also requires NEW and OLD to produce the
 same greedy replies (text, finish reason, tool calls, logprobs) for plain, structured, and multi-turn requests.
 """
-import argparse, http.client, json, os, socket, subprocess, sys, tempfile, time
+import argparse, http.client, json, os, socket, subprocess, sys, tempfile, threading, time
 
 PORT = 8089
 SCHEMA = {"type": "object", "required": ["name", "count"], "properties": {
@@ -103,6 +103,73 @@ def first_token_ms(exe, capi):
     return first, total, reads
 
 
+def raw(body, path="/v1/chat/completions", leave=None):
+    """(status, reply text) of one request, streamed or whole; `leave` hangs up after that many seconds."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    c.request("POST", path, json.dumps(dict(body, temperature=0)))
+    if leave is not None:
+        time.sleep(leave)
+        c.sock.shutdown(socket.SHUT_RDWR)
+        c.close()
+        return None
+    r = c.getresponse()
+    data = r.read().decode()
+    c.close()
+    events = [json.loads(x[6:]) for x in data.splitlines() if x.startswith("data: ") and x != "data: [DONE]"] if body.get("stream") else [json.loads(data)]
+    text = ""
+    for e in events:
+        if "error" in e:
+            return r.status, "error: " + e["error"]["message"]
+        for x in e.get("choices") or []:
+            text += (x.get("delta") or x.get("message") or {}).get("content") or ""
+        text += (e.get("delta") or {}).get("text") or ""
+        text += "".join(x.get("text", "") for x in e.get("content") or [])
+    return r.status, text
+
+
+def queue(exe, capi):
+    """Requests that come while another runs wait their turn, whatever becomes of the ones ahead of them."""
+    chat, claude = "/v1/chat/completions", "/v1/messages"
+    say = lambda i, **more: dict({"messages": [{"role": "user", "content": "request %d" % i}], "max_tokens": 60 + 10 * i}, **more)
+    work = [(say(i, stream=i % 3 != 1), claude if i % 4 == 3 else chat) for i in range(8)]
+    s, bad = Server(exe, capi, {"MOCK_DECODE_US": "6000"}), 0
+    try:
+        alone = [raw(*w) for w in work]
+        got, order = {}, []
+
+        def run(key, *a):
+            got[key] = raw(*a)
+            order.append(key)
+
+        def together(jobs):
+            got.clear()
+            order.clear()
+            ts = [threading.Thread(target=run, args=(k, *j)) for k, j in enumerate(jobs)]
+            for t in ts:
+                t.start()
+                time.sleep(0.02)
+            for t in ts:
+                t.join()
+            return [got[k] for k in range(len(jobs))]
+
+        for name, jobs, want in (
+            ("all at once", work, alone),
+            ("one runs and leaves, two leave while they wait", [work[7] + (0.1,), work[1] + (0.05,), work[2], work[3] + (0.05,), work[4]], [None, None, alone[2], None, alone[4]]),
+            ("a prompt that does not fit", [work[7], (say(0, stream=True, messages=[{"role": "user", "content": "x" * 300000}]), chat),
+                                            (say(0, messages=[{"role": "user", "content": "x" * 300000}]), chat), work[5]], [alone[7], "error", "error", alone[5]]),
+        ):
+            have = together(jobs)
+            ok = all(h == w or (w == "error" and h[1].startswith("error: prefill exceeds")) for h, w in zip(have, want))
+            in_line = order == sorted(order) or want is not alone
+            print(f"queue, {name}: {'ok' if ok and in_line else 'FAIL'}")
+            if not (ok and in_line):
+                print("  ", order, [str(h)[:90] for h in have])
+                bad += 1
+    finally:
+        bad += s.close()
+    return bad
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--exe", required=True)
@@ -126,6 +193,7 @@ def main():
     if isinstance(failed, tuple) or "injected" not in json.dumps(failed) or not isinstance(after, tuple):
         print(f"FAIL: a failed prompt read: {failed} and the request after it: {after}")
         bad += 1
+    bad += queue(a.exe, a.capi)
     for name, env in MODES.items():
         env = dict(env)
         args = env.pop("ARGS", "").split()

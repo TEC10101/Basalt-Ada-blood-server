@@ -2496,6 +2496,10 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
         }
     }
 
+    fn busy() -> bool {
+        state.with { st => st.active is .Some(_) }
+    }
+
     fn idle() {
         state.with { mut st => idle_step(mut st) }
     }

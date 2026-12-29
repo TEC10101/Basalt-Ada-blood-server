@@ -319,6 +319,8 @@ priv struct UiTelemetryState {
     hw_last: HwSample
     hw_sampled: bool
     live_req: Option<LiveReqView>
+    /// Requests waiting for the engine.
+    queued: u64
     last_slot_ctx_used: u64
     last_timings_valid: bool
     last_prompt_tokens: u32
@@ -360,6 +362,7 @@ priv fn init_ui_telemetry(now_sec: u64) -> UiTelemetryState {
         hw_last: HwSample {},
         hw_sampled: false,
         live_req: .None,
+        queued: 0u64,
         last_slot_ctx_used: 0u64,
         last_timings_valid: false,
         last_prompt_tokens: 0u32,
@@ -1169,7 +1172,11 @@ priv fn format_ui_state_json(ui: UiTelemetryState, info: basalt_blood.engine.Mod
             if dec { b.push_str("\"decoding\"") } else { b.push_str("\"prefill\"") }
             b.push_str(",\"prefill_tok_s_mean\":")
             if !dec && lv.prefill_tok_s > 0.0 { push_f64_1(mut b, lv.prefill_tok_s) } else { b.push_str("null") }
-            b.push_str(",\"load\":null,\"queued\":0,\"slots\":{\"total\":1,\"active\":1,\"queue_depth\":0},\"queue\":[],\"kv\":{\"used_tokens\":")
+            b.push_str(",\"load\":null,\"queued\":")
+            b.push_u64(ui.queued)
+            b.push_str(",\"slots\":{\"total\":1,\"active\":1,\"queue_depth\":")
+            b.push_u64(ui.queued)
+            b.push_str("},\"queue\":[],\"kv\":{\"used_tokens\":")
             b.push_u64(lv.prompt_tokens.to_u64() + lv.generated.to_u64())
             b.push_str(",\"capacity_tokens\":")
             b.push_u64(info.context_length)
@@ -1242,7 +1249,9 @@ priv fn format_status_json(ui: UiTelemetryState, info: basalt_blood.engine.Model
             let dec = lv.got_first_token
             let elapsed_s: f64 = if now_ns > lv.started_ns { (now_ns - lv.started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
             let tok_s = live_decode_tok_s(lv, now_ns)
-            b.push_str(",\"busy\":true,\"queued\":0,\"phase\":")
+            b.push_str(",\"busy\":true,\"queued\":")
+            b.push_u64(ui.queued)
+            b.push_str(",\"phase\":")
             if dec { b.push_str("\"decoding\"") } else { b.push_str("\"prefill\"") }
             b.push_str(",\"generated\":")
             b.push_u64(lv.generated.to_u64())

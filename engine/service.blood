@@ -151,6 +151,8 @@ pub service Engine {
     fn cancel(handle: u64)
     fn release(handle: u64)
     fn trim() -> TrimReport fails { EngineError }
+    /// Whether `start` would fail with `Busy` now.
+    fn busy() -> bool
     /// Called about once a second while the host has nothing else to do: work that must not sit in front of a reply.
     fn idle()
 }
@@ -641,6 +643,7 @@ pub layer Engine.SimWithDialect(model_id: str, arch: str, chat_format: str): Eng
     fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
     fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
     fn release(handle: u64) { sim_release_from_state(state, handle) }
+    fn busy() -> bool { false }
     fn idle() {}
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }
@@ -656,6 +659,7 @@ pub layer Engine.Sim(model_id: str): Engine {
     fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
     fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
     fn release(handle: u64) { sim_release_from_state(state, handle) }
+    fn busy() -> bool { false }
     fn idle() {}
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }

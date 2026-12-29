@@ -105,6 +105,45 @@ priv struct ActiveFlight {
     pending_done: bool
 }
 
+/// A request that waits for the engine. Its response is open already, so what is left of it runs in `pull`.
+priv struct WaitingRequest {
+    fid: u64
+    request_id: u64
+    begin: BeginReqInfo
+    work: WaitingWork
+    beat_ns: u64
+}
+
+priv struct ReadyBody {
+    fid: u64
+    request_id: u64
+    data: Vec<u8>
+    pos: u64
+}
+
+priv enum WaitingWork {
+    /// A stream: its flight waits in `ServerState.flights` with no engine handle.
+    Stream { gen: basalt_blood.engine.GenRequest }
+    /// A reply sent whole.
+    Whole { parsed: ParsedRequest, created: u64, uses_control_marks: bool }
+}
+
+priv enum WaitStep {
+    /// The flight is not waiting.
+    None
+    /// Its turn has not come.
+    Hold
+    /// The stream has the engine now, or failed to start.
+    Started { handle: u64, start_ns: u64, error: Option<str> }
+    /// Its whole answer is in `bodies`.
+    Answered
+}
+
+/// Requests held at once; the next one gets a 503.
+priv const MAX_WAITING: u64 = 64u64
+/// How often a waiting response shows a sign of life, for clients and proxies that time out on silence.
+priv const WAIT_BEAT_NS: u64 = 5_000_000_000u64
+
 priv struct ServerMetrics {
     registry: metrics.Registry
     requests_total: metrics.Counter
@@ -154,6 +193,10 @@ priv struct ServerState {
     cached_meta: Option<CachedModelMeta>
     flights: std.SecureMap<u64, std.Box<ActiveFlight>>
     req_to_flight: std.SecureMap<u64, u64>
+    /// Requests the engine had no room for, first come first served.
+    waiting: Vec<WaitingRequest>
+    /// Whole answers of requests that waited, on their way out piece by piece.
+    bodies: Vec<ReadyBody>
     m: ServerMetrics
     ui: UiTelemetryState
     wake: Option<http.ServerHandle>
@@ -183,6 +226,8 @@ pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, 
         cached_meta: .None,
         flights,
         req_to_flight: req_map,
+        waiting: [],
+        bodies: [],
         m: init_metrics(),
         ui: init_ui_telemetry(now_sec),
         wake: .None,
@@ -834,6 +879,8 @@ priv struct NonStreamOutcome {
 
 /// Runs a complete non-streaming generation and formats OpenAI or Anthropic JSON.
 priv fn run_non_streaming(
+    started: Result<u64, basalt_blood.engine.EngineError>,
+    t_start: u64,
     parsed: ParsedRequest,
     req_id_str: str,
     req_id_num: u64,
@@ -842,14 +889,11 @@ priv fn run_non_streaming(
     move m: ServerMetrics,
 ) -> NonStreamOutcome needs { basalt_blood.engine.Engine } {
     defer close_metrics(move m)
-    let t_start = std.perf.now_ns()
-    let eng_h = basalt_blood.engine.Engine.start(parsed.gen) catch {
-        basalt_blood.engine.EngineError { kind, message } => {
-            let status: u16 = match kind {
-                .Busy => 503u16
-                .InvalidRequest => 400u16
-                _ => 500u16
-            }
+    let eng_h: u64 = match started {
+        .Ok(h) => h
+        .Err(e) => {
+            let message = e.message.clone()
+            let status = start_error_status(e.kind)
             let body = format_error_json("engine_error", message)
             return NonStreamOutcome {
                 resp: json_response(status, body.clone()),
@@ -1302,6 +1346,186 @@ priv fn ensure_initial_hw_sample(rt: ServerRuntime) needs { HwTelemetry } {
     }
 }
 
+priv fn start_error_status(kind: basalt_blood.engine.EngineErrorKind) -> u16 {
+    match kind {
+        .Busy => 503u16
+        .InvalidRequest => 400u16
+        _ => 500u16
+    }
+}
+
+priv fn next_request_id(mut st: ServerState, kind: ApiKind) -> (u64, str) {
+    st.m.requests_total.inc()
+    let id = st.next_flight_id
+    st.next_flight_id += 1u64
+    let id_str = match kind {
+        .OpenAiChat => "chatcmpl-$id"
+        .OpenAiCompletion => "cmpl-$id"
+        .AnthropicMessages => "msg_$id"
+    }
+    (id, id_str)
+}
+
+priv fn push_waiting(mut st: ServerState, move w: WaitingRequest) {
+    st.waiting.push(move w)
+    st.ui.queued = st.waiting.len()
+}
+
+/// The engine is free: brings the reactor back at once for whoever is next, not at its next tick.
+priv fn wake_waiting(rt: ServerRuntime) {
+    let handle: Option<http.ServerHandle> = std.sync.Shared.with_mutex(rt.inner) { st =>
+        if st.waiting.len() > 0u64 && st.wake is .Some(h) { .Some(h.share()) } else { .None }
+    }
+    match move handle {
+        .Some(h) => {
+            h.wake()
+            http.ServerHandle.release(move h)
+        }
+        .None => ()
+    }
+}
+
+/// Runs a started request to its end and builds the whole answer.
+priv fn answer_whole(
+    rt: ServerRuntime,
+    started: Result<u64, basalt_blood.engine.EngineError>,
+    start_ns: u64,
+    parsed: ParsedRequest,
+    id: u64,
+    created: u64,
+    uses_control_marks: bool,
+    move begin: BeginReqInfo,
+) -> http.Response needs { basalt_blood.engine.Engine, http.SseHub, std.sys.Clock } {
+    let id_str = begin.req_id.clone()
+    let path = begin.path.clone()
+    let api = begin.api.clone()
+    let model = begin.model.clone()
+    let m = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        ui_begin_request(mut st.ui, move begin)
+        ServerMetrics {
+            registry: st.m.registry.share(),
+            requests_total: st.m.requests_total.share(),
+            prompt_tokens_total: st.m.prompt_tokens_total.share(),
+            completion_tokens_total: st.m.completion_tokens_total.share(),
+            active_streams: st.m.active_streams.share(),
+            ttft_seconds: st.m.ttft_seconds.share(),
+        }
+    }
+    let outcome = run_non_streaming(started, start_ns, parsed, id_str.clone(), id, created, uses_control_marks, move m)
+    let end_ms = unix_now_ms()
+    let end_ns = std.perf.now_ns()
+    let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        let prev = st.ui.next_log_id
+        ui_finish_request(mut st.ui, FinishReqInfo {
+            req_id: id_str,
+            path,
+            api,
+            model,
+            http_status: outcome.http_status,
+            finish_reason: outcome.finish_reason,
+            error_msg: outcome.error_msg,
+            prompt_tokens: outcome.prompt_tokens,
+            reused_tokens: outcome.reused_tokens,
+            completion_tokens: outcome.completion_tokens,
+            prompt_ms: outcome.prompt_ms,
+            decode_ms: outcome.decode_ms,
+            started_ns: outcome.started_ns,
+            first_token_ns: outcome.first_token_ns,
+            got_first_token: outcome.got_first_token,
+            expert_hits: outcome.expert_hits,
+            expert_lookups: outcome.expert_lookups,
+            expert_offloaded: outcome.expert_offloaded,
+            expert_file_reads: outcome.expert_file_reads,
+            drafts_offered: outcome.drafts_offered,
+            drafts_accepted: outcome.drafts_accepted,
+            draft_windows: outcome.draft_windows,
+            output_text: outcome.output_text,
+            reasoning_text: outcome.reasoning_text,
+            response_json: outcome.response_json,
+            tool_calls: move outcome.tool_calls,
+            now_ms: end_ms,
+            now_ns: end_ns,
+        })
+        prev
+    }
+    publish_ui_updates(rt, true, .Some(prev_log))
+    outcome.resp
+}
+
+/// One turn of a request that waits: starts it when it is first in line and the engine is free.
+priv fn step_waiting(
+    rt: ServerRuntime,
+    fid: u64,
+    mut out: std.bytes.Bytes,
+) -> WaitStep needs { basalt_blood.engine.Engine, http.SseHub, std.sys.Clock } {
+    let now_ns = std.perf.now_ns()
+    let free = !basalt_blood.engine.Engine.busy()
+    let found = false
+    let next: Option<WaitingRequest> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        for i in 0u64..st.waiting.len() {
+            if st.waiting[i].fid != fid { continue }
+            found = true
+            if i == 0u64 && free { return st.waiting.try_remove(0u64) }
+            if now_ns - st.waiting[i].beat_ns >= WAIT_BEAT_NS {
+                st.waiting[i].beat_ns = now_ns
+                // Clients skip SSE comments, and whitespace before a JSON value.
+                if st.waiting[i].work is .Stream { .. } { out.push_bytes(b": queued\n\n") } else { out.push_bytes(b"\n") }
+            }
+            break
+        }
+        .None
+    }
+    let .Some(w) = move next else {
+        return if found { .Hold } else { .None }
+    }
+    let gen = match w.work {
+        .Stream { gen } => gen
+        .Whole { parsed, .. } => parsed.gen
+    }
+    let started: Result<u64, basalt_blood.engine.EngineError> = try basalt_blood.engine.Engine.start(gen)
+    let WaitingRequest { begin, work, request_id, .. } = move w
+    begin.now_ns = now_ns
+    begin.now_ms = unix_now_ms()
+    std.sync.Shared.with_mutex(rt.inner) { mut st => st.ui.queued = st.waiting.len() }
+    match work {
+        .Whole { parsed, created, uses_control_marks } => {
+            // The status line is out already: an error can only be told in the body.
+            let resp = answer_whole(rt, started, now_ns, parsed, fid, created, uses_control_marks, move begin)
+            let data = resp.body.as_bytes().to_vec()
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                st.bodies.push(ReadyBody { fid, request_id, data: move data, pos: 0u64 })
+            }
+            wake_waiting(rt)
+            .Answered
+        }
+        .Stream { .. } => {
+            std.sync.Shared.with_mutex(rt.inner) { mut st => ui_begin_request(mut st.ui, move begin) }
+            match started {
+                .Ok(h) => .Started { handle: h, start_ns: now_ns, error: .None }
+                .Err(e) => .Started { handle: 0u64, start_ns: now_ns, error: .Some(e.message) }
+            }
+        }
+    }
+}
+
+/// Moves the next piece of a `ReadyBody` to `out`; `.None` when `fid` has none.
+priv fn drain_ready_body(rt: ServerRuntime, fid: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        for i in 0u64..st.bodies.len() {
+            if st.bodies[i].fid != fid { continue }
+            let from = st.bodies[i].pos
+            let to = std.num.min(from + PULL_MAX_EMIT_BYTES, st.bodies[i].data.len())
+            out.push_bytes(st.bodies[i].data.view_of()[from..to])
+            st.bodies[i].pos = to
+            if to < st.bodies[i].data.len() { return .Some(.More) }
+            let _ = st.req_to_flight.remove(st.bodies[i].request_id)
+            let _ = st.bodies.try_remove(i)
+            return .Some(.Done)
+        }
+        .None
+    }
+}
+
 priv fn handle_exchange_request(
     rt: ServerRuntime,
     meta: http.RequestMeta,
@@ -1522,117 +1746,76 @@ priv fn handle_exchange_request(
             let prompt_est_raw: u32 = ((parsed.gen.prompt.len() + 3u64) / 4u64).to_u32()
             let prompt_est: u32 = if prompt_est_raw == 0u32 { 1u32 } else { prompt_est_raw }
 
+            let start_ns = std.perf.now_ns()
+            let begin = BeginReqInfo {
+                req_id: "",
+                path: path_lbl.clone(),
+                api: api_lbl,
+                model: parsed.model.clone(),
+                stream: parsed.stream,
+                response_format: rf_lbl,
+                raw_input: raw_input_str,
+                tools: move mon_tools_offered,
+                prompt_tokens: prompt_est,
+                max_tokens: parsed.gen.sampling.max_tokens,
+                now_ms,
+                now_ns: start_ns,
+            }
+            // Behind others, not even an idle engine is this request's to take.
+            let others = std.sync.Shared.with_mutex(rt.inner) { st => st.waiting.len() }
+            if others >= MAX_WAITING {
+                return .Reply(json_response(503u16, format_error_json("engine_error", "too many requests are waiting")))
+            }
+            let wait: bool = others > 0u64 || basalt_blood.engine.Engine.busy()
+            let started: Result<u64, basalt_blood.engine.EngineError> = if wait {
+                .Ok(0u64)
+            } else {
+                try basalt_blood.engine.Engine.start(parsed.gen)
+            }
+
             if !parsed.stream {
-                let (fid_num, req_id_str, m) = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                    st.m.requests_total.inc()
-                    let id = st.next_flight_id
-                    st.next_flight_id += 1u64
-                    let id_str = match parsed.kind {
-                        .OpenAiChat => "chatcmpl-$id"
-                        .OpenAiCompletion => "cmpl-$id"
-                        .AnthropicMessages => "msg_$id"
+                let (id, id_str) = std.sync.Shared.with_mutex(rt.inner) { mut st => next_request_id(mut st, parsed.kind) }
+                begin.req_id = id_str
+                if wait {
+                    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                        st.req_to_flight.insert(meta.request_id, id)
+                        push_waiting(mut st, WaitingRequest {
+                            fid: id,
+                            request_id: meta.request_id,
+                            begin: move begin,
+                            work: .Whole { parsed, created: now_sec, uses_control_marks: meta_m.uses_control_marks },
+                            beat_ns: start_ns,
+                        })
                     }
-                    ui_begin_request(mut st.ui, BeginReqInfo {
-                        req_id: id_str.clone(),
-                        path: path_lbl.clone(),
-                        api: api_lbl.clone(),
-                        model: parsed.model.clone(),
-                        stream: false,
-                        response_format: rf_lbl,
-                        raw_input: raw_input_str,
-                        tools: move mon_tools_offered,
-                        prompt_tokens: prompt_est,
-                        max_tokens: parsed.gen.sampling.max_tokens,
-                        now_ms,
-                        now_ns,
-                    })
-                    let ms = ServerMetrics {
-                        registry: st.m.registry.share(),
-                        requests_total: st.m.requests_total.share(),
-                        prompt_tokens_total: st.m.prompt_tokens_total.share(),
-                        completion_tokens_total: st.m.completion_tokens_total.share(),
-                        active_streams: st.m.active_streams.share(),
-                        ttft_seconds: st.m.ttft_seconds.share(),
-                    }
-                    (id, id_str, ms)
+                    let head = http.ResponseHead.ok()
+                    let _: () = head.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
+                    return .Pull { head: move head, flight: http.FlightId.new(id) }
                 }
-                let model_name = parsed.model.clone()
-                let outcome = run_non_streaming(parsed, req_id_str.clone(), fid_num, now_sec, meta_m.uses_control_marks, move m)
-                let end_ms = unix_now_ms()
-                let end_ns = std.perf.now_ns()
-                let prev_log = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                    let prev = st.ui.next_log_id
-                    ui_finish_request(mut st.ui, FinishReqInfo {
-                        req_id: req_id_str,
-                        path: path_lbl,
-                        api: api_lbl,
-                        model: model_name,
-                        http_status: outcome.http_status,
-                        finish_reason: outcome.finish_reason,
-                        error_msg: outcome.error_msg,
-                        prompt_tokens: outcome.prompt_tokens,
-                        reused_tokens: outcome.reused_tokens,
-                        completion_tokens: outcome.completion_tokens,
-                        prompt_ms: outcome.prompt_ms,
-                        decode_ms: outcome.decode_ms,
-                        started_ns: outcome.started_ns,
-                        first_token_ns: outcome.first_token_ns,
-                        got_first_token: outcome.got_first_token,
-                        expert_hits: outcome.expert_hits,
-                        expert_lookups: outcome.expert_lookups,
-                        expert_offloaded: outcome.expert_offloaded,
-                        expert_file_reads: outcome.expert_file_reads,
-                        drafts_offered: outcome.drafts_offered,
-                        drafts_accepted: outcome.drafts_accepted,
-                        draft_windows: outcome.draft_windows,
-                        output_text: outcome.output_text,
-                        reasoning_text: outcome.reasoning_text,
-                        response_json: outcome.response_json,
-                        tool_calls: move outcome.tool_calls,
-                        now_ms: end_ms,
-                        now_ns: end_ns,
-                    })
-                    prev
-                }
-                publish_ui_updates(rt, true, .Some(prev_log))
-                return .Reply(move outcome.resp)
+                let resp = answer_whole(rt, started, start_ns, parsed, id, now_sec, meta_m.uses_control_marks, move begin)
+                wake_waiting(rt)
+                return .Reply(move resp)
             }
 
             // Streaming SSE via Outcome.Pull
-            let start_ns = std.perf.now_ns()
-            let eng_h = basalt_blood.engine.Engine.start(parsed.gen) catch {
-                basalt_blood.engine.EngineError { kind, message } => {
-                    let status: u16 = match kind {
-                        .Busy => 503u16
-                        .InvalidRequest => 400u16
-                        _ => 500u16
-                    }
-                    return .Reply(json_response(status, format_error_json("engine_error", message)))
-                }
+            let eng_h: u64 = match started {
+                .Ok(h) => h
+                .Err(e) => return .Reply(json_response(start_error_status(e.kind), format_error_json("engine_error", e.message)))
             }
             let fid: u64 = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                st.m.requests_total.inc()
-                let id = st.next_flight_id
-                st.next_flight_id += 1u64
-                let id_str = match parsed.kind {
-                    .OpenAiChat => "chatcmpl-$id"
-                    .OpenAiCompletion => "cmpl-$id"
-                    .AnthropicMessages => "msg_$id"
+                let (id, id_str) = next_request_id(mut st, parsed.kind)
+                begin.req_id = id_str.clone()
+                let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
+                if wait {
+                    push_waiting(mut st, WaitingRequest {
+                        fid: id,
+                        request_id: meta.request_id,
+                        begin: move begin,
+                        work: .Stream { gen: parsed.gen },
+                        beat_ns: start_ns,
+                    })
+                } else {
+                    ui_begin_request(mut st.ui, move begin)
                 }
-                ui_begin_request(mut st.ui, BeginReqInfo {
-                    req_id: id_str.clone(),
-                    path: path_lbl.clone(),
-                    api: api_lbl,
-                    model: parsed.model.clone(),
-                    stream: true,
-                    response_format: rf_lbl,
-                    raw_input: raw_input_str,
-                    tools: move mon_tools_offered,
-                    prompt_tokens: prompt_est,
-                    max_tokens: parsed.gen.sampling.max_tokens,
-                    now_ms,
-                    now_ns: start_ns,
-                })
                 let stream_parser = basalt_blood.chat.DialectOutputParser.new(
                     basalt_blood.chat.DialectParserOpts {
                         format: parsed.chat_format,
@@ -1646,7 +1829,6 @@ priv fn handle_exchange_request(
                 if !parsed.forced_opening.is_empty() {
                     stream_parser.seed_forced_opening(parsed.forced_opening)
                 }
-                let stop_matcher = basalt_blood.chat.StopMatcher.new(parsed.gen.stop)
                 let oa_prefix = if parsed.kind is .OpenAiChat {
                     build_openai_chunk_prefix(id_str, now_sec, parsed.model)
                 } else {
@@ -1709,6 +1891,9 @@ priv fn handle_exchange_pull(
     std.sys.Clock,
 } {
     let fid: u64 = flight.raw()
+    let turn = step_waiting(rt, fid, mut out)
+    if turn is .Hold { return .Wait }
+    if drain_ready_body(rt, fid, mut out) is .Some(step) { return step }
     let fl_box_opt: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         st.flights.remove(fid)
     }
@@ -1737,8 +1922,14 @@ priv fn handle_exchange_pull(
         pending_sse_pos,
         pending_done,
     } = move fl
+    let start_error: Option<str> = .None
+    if turn is .Started { handle, start_ns, error } {
+        engine_handle = handle
+        started_ns = start_ns
+        start_error = error
+    }
 
-    if !sent_header {
+    if !sent_header && start_error is .None {
         sent_header = true
         match emit.kind {
             .OpenAiChat => {
@@ -1821,7 +2012,11 @@ priv fn handle_exchange_pull(
     let silent_steps: u64 = 0u64
     let stop_cancelled = false
     loop {
-        match basalt_blood.engine.Engine.next_step(engine_handle) {
+        let step: basalt_blood.engine.StepEvent = match start_error {
+            .Some(message) => .Failed { message: message.clone() }
+            .None => basalt_blood.engine.Engine.next_step(engine_handle)
+        }
+        match step {
             .Prefill { .. } => {
                 // Nothing to say yet, but the write is what finds a closed connection.
                 out.push_bytes(b": prefill\n\n")
@@ -2119,6 +2314,7 @@ priv fn handle_exchange_pull(
                     }
                 }
                 basalt_blood.engine.Engine.release(engine_handle)
+                wake_waiting(rt)
                 engine_handle = 0u64
                 let end_ms = unix_now_ms()
                 let end_ns = std.perf.now_ns()
@@ -2205,6 +2401,7 @@ priv fn handle_exchange_pull(
                 out.push_str(format_error_json("engine_error", message))
                 out.push_bytes(b"\n\n")
                 basalt_blood.engine.Engine.release(engine_handle)
+                wake_waiting(rt)
                 let end_ms = unix_now_ms()
                 let end_ns = std.perf.now_ns()
                 let out_str = std.text.from_utf8_lossy(mon_output.view_of())
@@ -2257,10 +2454,18 @@ priv fn handle_exchange_close(
     std.sys.Clock,
 } {
     http.SseHub.unsubscribe_all(meta.conn_id)
+    // One that was still waiting never got as far as the telemetry.
+    let waited = false
     let abandoned: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
         if st.req_to_flight.remove(meta.request_id) is .Some(fid) {
-            st.m.active_streams.dec()
-            st.flights.remove(fid)
+            let before = st.waiting.len()
+            st.waiting.retain { w => w.fid != fid }
+            st.ui.queued = st.waiting.len()
+            waited = st.ui.queued < before
+            st.bodies.retain { b => b.fid != fid }
+            let fl = st.flights.remove(fid)
+            if fl is .Some(_) { st.m.active_streams.dec() }
+            fl
         } else {
             .None
         }
@@ -2270,8 +2475,9 @@ priv fn handle_exchange_close(
         if fl.engine_handle != 0u64 {
             basalt_blood.engine.Engine.cancel(fl.engine_handle)
             basalt_blood.engine.Engine.release(fl.engine_handle)
+            wake_waiting(rt)
         }
-        if fl.pending_done {
+        if fl.pending_done || waited {
             return
         }
         let end_ms = unix_now_ms()
@@ -2485,7 +2691,9 @@ pub layer BasaltApp(web_dir: str): http.App needs {
                     .OpenAiCompletion => "cmpl-1"
                     .AnthropicMessages => "msg_1"
                 }
-                let out = run_non_streaming(parsed, id_str, 1u64, now_sec, info.uses_control_marks, move m)
+                let t_start = std.perf.now_ns()
+                let started = try basalt_blood.engine.Engine.start(parsed.gen)
+                let out = run_non_streaming(started, t_start, parsed, id_str, 1u64, now_sec, info.uses_control_marks, move m)
                 out.resp
             }
             ROUTE_INDEX | ROUTE_API_MONITOR_PAGE => serve_static_file(StaticAssetSpec { web_dir: web_dir.clone(), rel_a: "index.html" })
