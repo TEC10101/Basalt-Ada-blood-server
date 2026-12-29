@@ -36,6 +36,13 @@ test "prompt strides end on absolute multiples and finish the prompt" {
     assert stride_end(8192u64, 16_384u64, 20_000u64) == 20_000u64
 }
 
+test "prompt strides default on for dense models and off for expert models" {
+    assert resolve_stride(-1i64, 0i64) == DEFAULT_PREFILL_STRIDE
+    assert resolve_stride(-1i64, 256i64) == 0u64
+    assert resolve_stride(0i64, 0i64) == 0u64
+    assert resolve_stride(4096i64, 256i64) == 4096u64
+}
+
 test "common_prefix_len stops at the first difference and at its limit" {
     let a: [i32; 5] = [1i32, 2i32, 3i32, 4i32, 5i32]
     let b: [i32; 4] = [1i32, 2i32, 3i32, 9i32]

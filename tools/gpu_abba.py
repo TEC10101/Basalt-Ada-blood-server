@@ -219,11 +219,13 @@ def main():
     if not a.skip_build:
         build_next()
     say("GPU memory used/total MiB:", gpu_mib())
-    arms = {"base": (BASE, []), "next": (NEXT, []), "next, stride 0": (NEXT, ["--prefill-stride", "0"])}
     failed = False
     for name, (ctx, args) in models(a).items():
         if a.only and a.only != name:
             continue
+        # The third arm is the prompt-reading mode this model does not use by default.
+        stride = "8192" if name == "qwen4" else "0"
+        arms = {"base": (BASE, []), "next": (NEXT, []), f"next, stride {stride}": (NEXT, ["--prefill-stride", stride])}
         got = {k: {} for k in arms}
         for arm in (list(arms) + list(arms)[::-1]) * a.rounds:
             exe, extra = arms[arm]
@@ -247,10 +249,10 @@ def main():
             finally:
                 if s:
                     s.stop()
-        say(f"\n{name:44s}" + "".join(f"{k:>18s}" for k in arms))
+        say(f"\n{name:44s}" + "".join(f"{k:>20s}" for k in arms))
         for k in got["base"] or got["next"]:
             if k[0] != "_":
-                say(f"{k:44s}" + "".join(f"{statistics.median(got[x][k]):18.1f}" if k in got[x] else f"{'-':>18s}" for x in arms))
+                say(f"{k:44s}" + "".join(f"{statistics.median(got[x][k]):20.1f}" if k in got[x] else f"{'-':>20s}" for x in arms))
         for k in ("_prose", "_json"):
             for arm in list(arms)[1:]:
                 x, y = got["base"].get(k, []), got[arm].get(k, [])
@@ -261,7 +263,7 @@ def main():
                 say(f"INVALID JSON from {arm}: {len(got[arm]['_invalid_json'])}")
         say("")
     say("GPU memory used/total MiB:", gpu_mib())
-    if not failed and not a.only:
+    if not failed:
         os.remove(BASE)
     say("DONE with failures" if failed else "DONE")
     return 1 if failed else 0

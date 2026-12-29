@@ -29,7 +29,7 @@ A native, Python-free OpenAI- and Anthropic-compatible LLM inference server writ
   - **Pinned resident CPU experts** (`--resident-experts`) and elastic KV paging for 16 GiB Ada cards.
 - **Structured Outputs:** Constrained JSON object, JSON Schema, and EBNF decoding via Blood's native `grammar` package, with DFlash2 and SuffixDrafter speculation kept on (`--no-grammar-spec` turns it off).
 - **Shared-Prefix Capture:** when two conversations start with the same prompt prefix (one system prompt and tool list, or a branch), it is read again and parked while the server is idle, so the next one starts from it (`--no-prefix-capture`).
-- **Cancelable Prompt Reads:** long prompts are read `--prefill-stride` tokens at a time (default 8,192), so a client that disconnects ends the read and other requests are served in between.
+- **Cancelable Prompt Reads:** long prompts are read `--prefill-stride` tokens at a time (default 8,192), so a client that disconnects ends the read and the next request does not wait for all of it. Off by default for models with routed experts, which would lend and return expert-cache slots at every step.
 - **Built-In Web UI & Hardware Telemetry:** Serves Basalt-Ada's `serve/web` frontend (`/`, `/api-monitor`, `/api/state/stream`, `/api/monitor`, `/api/logs`) with live GPU/VRAM/CPU/RAM telemetry via NVML (`c_src/platform_dl.c`).
 - **Deterministic Simulation Mode (`--sim`):** Runs the complete HTTP/SSE server and test suite with an in-memory `Engine.Sim` layer and zero GPU required.
 
@@ -111,18 +111,19 @@ Measured on **Ryzen 9 9950X3D (Windows 11 x64)** with zero GPU load (`--bench-lo
 | Release binary size (`basalt-blood.exe`) | `3,847,680 B` | **`3,660,288 B`** | **`-187.4 KB`** (`-4.9%`) |
 | Idle process RSS (`--bench-loopback`) | `4,008 KiB` | **`3,988 KiB`** | `~3.9 MiB` |
 
-### 4. Live Path Without a GPU (`tools/mock`)
+### 4. Streaming, Structured Output, and Prompt Reuse on the RTX 4080
 
-Measured on a 2-vCPU Linux VM (Blood `0.0.25`), previous build vs. this one. The mock engine's times are assumptions (12 ms per one-row window, 3 ms per draft block, 5,000 tok/s prefill), so read the ratios as what the host does with such an engine, not as RTX 4080 results.
+`tools/gpu_abba.py`, medians of one mirrored round (build before / build after / build after / build before), same `basalt_capi.dll`. Muse Glimmer's absolute speed drifted by up to 15% between server starts, so single differences below that are noise.
 
-| Workload | Before | After |
-|---|---:|---:|
-| First token on the wire, 200-token stream (8 ms windows) | `588 ms` (whole reply in one write) | **`8.2 ms`** |
-| `/health` while a stream runs | until the reply ends | **`38 ms`** |
-| JSON Schema output, linear drafts | `82 tok/s` | **`177 tok/s`** |
-| JSON Schema output, tree drafts | `82 tok/s` | **`149 tok/s`** |
-| Third chat on a shared 6K-token prefix, TTFT | `1,346 ms` | **`39 ms`** |
-| Request behind a client that left a 60K-token prompt, TTFT | `11.3 s` | **`0.67 s`** |
+| Workload | Qwen4 before | Qwen4 after | Muse Glimmer before | Muse Glimmer after |
+|---|---:|---:|---:|---:|
+| First text on the wire, 200-token stream | `1,287 ms` | **`92 ms`** | `1,710 ms` | **`436 ms`** |
+| JSON Schema output | `98.9 tok/s` | **`205.4 tok/s`** | `49.1 tok/s` | **`124.5 tok/s`** |
+| New chat on a shared 6K-token prefix, 1 token | `575 ms` | **`58 ms`** | `5,237 ms` | **`369 ms`** |
+| Request behind a client that left a 26K-token prompt | `1,755 ms` | `1,918 ms` (noise) | `23.1 s` | **`6.9 s`** |
+| Prose, cold 20K prompt, follow-up turn, VRAM | | unchanged within noise | | unchanged within noise |
+
+Qwen4 ran with `--prefill-stride 0`, now its default. Its greedy text varies from run to run in both builds; Muse Glimmer's was identical in every run of both.
 
 | Host CPU benchmark (`blood bench`) | Before | After |
 |---|---:|---:|

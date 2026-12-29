@@ -14,7 +14,7 @@ SCHEMA = {"type": "object", "required": ["name", "count"], "properties": {
     "nested": {"type": "object", "properties": {"ok": {"type": "boolean"}, "ratio": {"type": "number"}}}, "note": {"type": "string"}}}
 JSON_SCHEMA = {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA}}
 MODES = {"blocking drafts": {}, "async drafts": {"MOCK_DRAFT_ASYNC": "1"}, "tree drafts": {"MOCK_DRAFT_ASYNC": "1", "MOCK_DRAFT_TREE": "1"},
-         "window 1": {"MOCK_WINDOW": "1"}, "window 16, noisy": {"MOCK_WINDOW": "16", "MOCK_NOISE": "25"}}
+         "window 1": {"MOCK_WINDOW": "1"}, "dense model, prompts in steps": {"MOCK_EXPERTS": "0"}, "expert model, prompts in steps": {"ARGS": "--prefill-stride 4096"}, "window 16, noisy": {"MOCK_WINDOW": "16", "MOCK_NOISE": "25"}}
 
 
 def listening():
@@ -26,12 +26,12 @@ def listening():
 
 
 class Server:
-    def __init__(self, exe, capi, env):
+    def __init__(self, exe, capi, env, args=()):
         self.dir = tempfile.TemporaryDirectory()
         model = os.path.join(self.dir.name, "mock.basalt")
         open(model, "wb").write(bytes(64))
         self.log = open(os.path.join(self.dir.name, "log"), "w+")
-        self.p = subprocess.Popen([os.path.abspath(exe), "--model", model, "--capi-dll", os.path.abspath(capi), "--port", str(PORT)],
+        self.p = subprocess.Popen([os.path.abspath(exe), "--model", model, "--capi-dll", os.path.abspath(capi), "--port", str(PORT), *args],
                                   stderr=self.log, env=dict(os.environ, **env))
         for _ in range(200):
             if listening():
@@ -117,12 +117,25 @@ def main():
     if first > total / 4:
         print("FAIL: tokens are held back, or the reactor wake is slow")
         bad += 1
+    s = Server(a.exe, a.capi, {"MOCK_FAIL_READ": "2"}, ["--prefill-stride", "4096"])
+    long = {"messages": [{"role": "user", "content": "x" * 20000}], "max_tokens": 20}
+    try:
+        failed, after = ask(long), ask(long)
+    finally:
+        s.close()
+    if isinstance(failed, tuple) or "injected" not in json.dumps(failed) or not isinstance(after, tuple):
+        print(f"FAIL: a failed prompt read: {failed} and the request after it: {after}")
+        bad += 1
     for name, env in MODES.items():
+        env = dict(env)
+        args = env.pop("ARGS", "").split()
         got = []
         for exe in ([a.base] if a.base else []) + [a.exe]:
-            s = Server(exe, a.capi, env)
-            got.append(replies())
-            v = s.close()
+            s = Server(exe, a.capi, env, args if exe == a.exe else ())
+            try:
+                got.append(replies())
+            finally:
+                v = s.close()
             if v and exe == a.exe:
                 print(f"FAIL: {v} engine contract violations ({name})")
                 bad += 1

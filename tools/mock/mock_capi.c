@@ -21,6 +21,7 @@
  *   MOCK_NOISE        percent of picks that leave the script (default 5)
  *   MOCK_STATS        file that receives the call counters when the model closes
  */
+#define _CRT_SECURE_NO_WARNINGS
 #include "basalt/capi/basalt_capi.h"
 
 #include <stdio.h>
@@ -50,6 +51,8 @@ struct BasaltSession {
     int64_t win_pos;
     int32_t win_in[64], win_out[64];
     int win_tree;
+    int loan;               /* a prompt read is open (BASALT_PREFILL_MORE): its buffers are lent from the expert cache */
+    int64_t backed;         /* positions with KV cells */
     int drafting, n_draft, tree;
     double draft_done_us;
     int32_t draft[64];
@@ -62,7 +65,7 @@ static struct {
         draft_begin, draft_end, reset, reset_keep, park, restore, parked_positions, violations;
 } S;
 static char g_err[256];
-static int cfg_window = 8, cfg_async, cfg_tree, cfg_noise = 5;
+static int cfg_window = 8, cfg_async, cfg_tree, cfg_noise = 5, cfg_experts, cfg_fail_read, reads;
 static double cfg_decode, cfg_draft, cfg_prefill, cfg_copy;
 static const char* cfg_arch = "qwen4exp";
 static struct BasaltModel g_model;
@@ -125,6 +128,7 @@ BASALT_CAPI_EXPORT int32_t basalt_open_model(const char* path, const BasaltLoadO
     cfg_window = env_int("MOCK_WINDOW", 8); cfg_decode = env_int("MOCK_DECODE_US", 0); cfg_draft = env_int("MOCK_DRAFT_US", 0);
     cfg_async = env_int("MOCK_DRAFT_ASYNC", 0); cfg_tree = env_int("MOCK_DRAFT_TREE", 0); cfg_prefill = env_int("MOCK_PREFILL_US", 0);
     cfg_copy = env_int("MOCK_COPY_US", 0); cfg_noise = env_int("MOCK_NOISE", 5);
+    cfg_experts = env_int("MOCK_EXPERTS", 128); cfg_fail_read = env_int("MOCK_FAIL_READ", 0);
     if (o->spec == 1) cfg_window = 1;
     fprintf(stderr, "mock: kv_resident=%lld kv_floor=%lld pool_workers=%d draft_experts=%d expert_profile=%s\n",
             (long long) o->kv_resident, (long long) o->kv_floor, o->pool_workers, o->draft_experts, o->expert_profile);
@@ -144,7 +148,7 @@ BASALT_CAPI_EXPORT void basalt_close_model(BasaltModel* m) {
 }
 BASALT_CAPI_EXPORT int32_t basalt_model_desc(const BasaltModel* m, BasaltModelDesc* d) {
     (void) m; memset(d, 0, sizeof *d); d->struct_size = sizeof *d; d->capabilities = BASALT_CAP_DRAFTER | BASALT_CAP_RESAMPLE | BASALT_CAP_PARK;
-    d->n_layers = 2; d->n_embd = 8; d->n_vocab = N_VOCAB; d->max_context = MAX_CTX; d->context_length = MAX_CTX; d->max_sessions = 1;
+    d->n_layers = 2; d->n_expert = cfg_experts; d->n_embd = 8; d->n_vocab = N_VOCAB; d->max_context = MAX_CTX; d->context_length = MAX_CTX; d->max_sessions = 1;
     d->max_window = cfg_window; snprintf(d->arch, sizeof d->arch, "%s", cfg_arch); snprintf(d->model_name, sizeof d->model_name, "mock");
     snprintf(d->chat_format, sizeof d->chat_format, "%s", strcmp(cfg_arch, "qwen4exp") ? cfg_arch : "qwen4"); return BASALT_OK;
 }
@@ -162,7 +166,13 @@ static int32_t settled(BasaltSession* s, const char* who) {
     if (s->drafting) { snprintf(m, sizeof m, "%s with a draft in flight", who); return fail(BASALT_ERR_INTERNAL, m); }
     return BASALT_OK;
 }
-static void clear_sess(BasaltSession* s) { s->pos = 0; s->pending = 0; s->n_draft = 0; free(s->mask); s->mask = NULL; }
+/* Elastic KV (qwen4exp): cells grow only while no prompt loan is out. */
+static int32_t kv_back(BasaltSession* s, int64_t n) {
+    if (n <= s->backed) return BASALT_OK;
+    if (s->loan) return fail(BASALT_ERR_INTERNAL, "elastic KV: a prompt's loan is still out");
+    s->backed = n; return BASALT_OK;
+}
+static void clear_sess(BasaltSession* s) { s->pos = 0; s->backed = 0; s->pending = 0; s->n_draft = 0; free(s->mask); s->mask = NULL; }
 BASALT_CAPI_EXPORT int32_t basalt_session_reset(BasaltSession* s) { int32_t r = settled(s, "session_reset"); if (r) return r; ++S.reset; clear_sess(s); return BASALT_OK; }
 #ifndef MOCK_WITHOUT_KEEP
 BASALT_CAPI_EXPORT int32_t basalt_session_reset_keep(BasaltSession* s, int64_t keep) {
@@ -179,6 +189,7 @@ BASALT_CAPI_EXPORT int32_t basalt_session_park(BasaltSession* s, uint32_t f, Bas
 }
 BASALT_CAPI_EXPORT int32_t basalt_session_restore(BasaltSession* s, const BasaltParkHandle* p) {
     int32_t r = settled(s, "session_restore"); if (r) return r;
+    if ((r = kv_back(s, p->n))) return r;
     ++S.restore; busy(cfg_copy * (double) p->n); need(s, p->n); memcpy(s->hist, p->hist, (size_t) p->n * sizeof(int32_t)); s->pos = p->n; return BASALT_OK;
 }
 BASALT_CAPI_EXPORT void basalt_park_release(BasaltParkHandle* p) { if (p) { free(p->hist); free(p); } }
@@ -189,10 +200,13 @@ BASALT_CAPI_EXPORT void basalt_sampler_params_default(BasaltSamplerParams* p) { 
 BASALT_CAPI_EXPORT int32_t basalt_prefill_chunk(BasaltSession* s, const int32_t* t, int32_t n, int64_t pos, const BasaltPrefillOpts* o, BasaltProgressCb cb, void* ud, volatile int32_t* cancel, int32_t* done) {
     int32_t r = settled(s, "prefill_chunk"); if (r) return r;
     if (done) *done = 0;
-    if (n == 0) return BASALT_OK;
+    if (n == 0) { if (!o || !(o->flags & BASALT_PREFILL_MORE)) s->loan = 0; return BASALT_OK; }
     if (pos != s->pos) return fail(BASALT_ERR_INTERNAL, "prefill away from the session's position");
     if (pos + n > MAX_CTX) return fail(BASALT_ERR_REFUSED, "prefill exceeds max_context");
     if (o && o->total_tokens < n) return fail(BASALT_ERR_INTERNAL, "total_tokens below this chunk");
+    if ((r = kv_back(s, pos + n))) return r;
+    s->loan = o && (o->flags & BASALT_PREFILL_MORE) && !(o->flags & BASALT_PREFILL_BETWEEN);
+    if (cfg_fail_read && ++reads == cfg_fail_read) { s->loan = 1; fprintf(stderr, "mock: read failure injected\n"); snprintf(g_err, sizeof g_err, "injected read failure"); return BASALT_ERR_INTERNAL; }
     ++S.prefill_calls; need(s, pos + n);
     for (int32_t i = 0; i < n;) {
         if (cancel && *cancel) { ++S.prefill_cancelled; return fail(BASALT_ERR_CANCELLED, "prefill cancelled"); }
@@ -242,6 +256,7 @@ BASALT_CAPI_EXPORT int32_t basalt_decode_window(BasaltSession* s, const int32_t*
     int32_t r = settled(s, "decode_window"); (void) sp; if (r) return r;
     if (pos != s->pos) return fail(BASALT_ERR_INTERNAL, "decode away from the session's position");
     if (n < 1 || n > cfg_window) return fail(BASALT_ERR_INTERNAL, "window wider than max_window");
+    if ((r = kv_back(s, pos + n))) return r;
     const int tree = n > 1 && s->tree && (f & BASALT_DECODE_DRAWN_DRAFTS);
     if (tree && (n > s->n_draft + 1 || memcmp(t + 1, s->draft, (size_t) (n - 1) * 4))) return fail(BASALT_ERR_INTERNAL, "a tree window whose rows are not the drafter's first nodes");
     const double t0 = now_us();
@@ -315,7 +330,9 @@ BASALT_CAPI_EXPORT int32_t basalt_tokenize(BasaltModel* m, const uint8_t* u, siz
 BASALT_CAPI_EXPORT int32_t basalt_detokenize_token(const BasaltModel* m, int32_t t, uint8_t* o, size_t cap, size_t* n) {
     (void) m; if (t < 0 || t >= N_VOCAB) return fail(BASALT_ERR_INVALID_ARG, "token id");
     const char one = (char) t; const char* p = t < 256 ? &one : SPECIAL[t - 256]; *n = t < 256 ? 1 : strlen(p);
-    if (!o) return BASALT_OK; if (cap < *n) return BASALT_ERR_BUFFER_TOO_SMALL; memcpy(o, p, *n); return BASALT_OK;
+    if (!o) return BASALT_OK;
+    if (cap < *n) return BASALT_ERR_BUFFER_TOO_SMALL;
+    memcpy(o, p, *n); return BASALT_OK;
 }
 BASALT_CAPI_EXPORT int32_t basalt_vocab_meta(const BasaltModel* m, BasaltVocabMeta* v) {
     (void) m; memset(v, 0xff, sizeof *v); v->struct_size = sizeof *v; v->vocab_size = N_VOCAB; v->eos_count = 2; v->eos_ids[0] = 257; v->eos_ids[1] = 258;

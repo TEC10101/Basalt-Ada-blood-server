@@ -26,6 +26,7 @@ pub const BASALT_DECODE_FIRST_CONT: u32 = 4u32
 pub const BASALT_DECODE_DEFER_COMMIT: u32 = 8u32
 pub const BASALT_DECODE_OUT_COLD: u32 = 1u32
 pub const BASALT_PREFILL_MORE: u32 = 1u32
+pub const BASALT_PREFILL_BETWEEN: u32 = 4u32
 pub const BASALT_TOK_PARSE_SPECIAL: u32 = 1u32
 
 @derive(Copy)
@@ -725,8 +726,8 @@ pub struct LiveConfig {
     pub pool_workers: i32 = 0i32
     pub draft_experts: i32 = 0i32
     pub expert_profile: str = ""
-    /// Prompt tokens read per `next_step` before yielding (`0` reads a prompt in one call).
-    pub prefill_stride: i64 = 8_192i64
+    /// Prompt tokens read per `next_step` before yielding (`0` reads a prompt in one call, negative picks by model).
+    pub prefill_stride: i64 = -1i64
     pub prefix_capture: bool = true
     pub grammar_spec: bool = true
 }
@@ -840,6 +841,8 @@ priv struct LiveState {
     /// The live conversation has ended a reply and is not parked yet (`idle`, or a prompt that replaces it, does that).
     park_due: bool
     prefill_stride: u64
+    /// A prompt read was left open for more: the engine may hold buffers for it until `close_read`.
+    read_open: bool
     prefix_capture: bool
     grammar_spec: bool
     /// A prefix two prompts shared, to be read again and parked once the server is idle.
@@ -1147,7 +1150,8 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
         checkpoints: Vec.with_capacity<ParkCheckpoint>(MAX_PREFIX_CHECKPOINTS),
         checkpoint_seq: 1u64,
         park_due: false,
-        prefill_stride: if cfg.prefill_stride > 0i64 { cfg.prefill_stride.to_u64() } else { 0u64 },
+        prefill_stride: resolve_stride(cfg.prefill_stride, desc.n_expert),
+        read_open: false,
         prefix_capture: cfg.prefix_capture,
         grammar_spec: cfg.grammar_spec
             && tbl.fp_session_resample_row != 0u64
@@ -1530,12 +1534,15 @@ priv fn close_round(mut st: LiveState, n: RoundNote, drafted: bool) {
 }
 
 /// Reads prompt tokens `[from, to)` into the session; `left` counts what the prompt still has to read, these included.
-/// `more` keeps the engine's prompt buffers for the next stretch.
+/// A stretch that is not the last leaves the read open, whatever comes of it.
 priv fn read_prompt(mut st: LiveState, tokens: [i32], from: u64, to: u64, left: u64) -> i32 needs { BasaltCapiIndirect } {
     let n: u64 = to - from
+    st.read_open = left > n
     let popts = BasaltPrefillOpts {
         struct_size: std.mem.size_of<BasaltPrefillOpts>().to_u32(),
-        flags: if left > n { BASALT_PREFILL_MORE } else { 0u32 },
+        // Expert models lend cache slots to a read, and elastic KV cannot grow for the next stretch while they are out:
+        // BETWEEN has the engine take them back after each one.
+        flags: if left > n { BASALT_PREFILL_MORE | BASALT_PREFILL_BETWEEN } else { 0u32 },
         total_tokens: left.to_i32(),
         reserved0: 0i32,
         rows_after: (left - n).to_i64(),
@@ -1577,6 +1584,21 @@ priv fn end_prompt_read(st: LiveState, pos: u64) needs { BasaltCapiIndirect } {
     let _ = BasaltCapiIndirect.prefill_chunk(
         st.tbl.fp_prefill_chunk, st.sess_h, none, 0i32, pos.to_i64(), popts, 0u64, 0u64, mut cancel, mut processed,
     )
+}
+
+/// Closes a read that stopped short or failed. Not done where it fails: the call clears the engine's error message.
+priv fn close_read(mut st: LiveState) needs { BasaltCapiIndirect } {
+    if !st.read_open { return }
+    st.read_open = false
+    end_prompt_read(st, st.live_tokens.len())
+}
+
+priv const DEFAULT_PREFILL_STRIDE: u64 = 8_192u64
+
+/// Models with routed experts read prompts whole unless asked: every stretch costs them a round of lending cache slots.
+priv fn resolve_stride(asked: i64, n_expert: i64) -> u64 {
+    if asked >= 0i64 { return asked.to_u64() }
+    if n_expert > 0i64 { 0u64 } else { DEFAULT_PREFILL_STRIDE }
 }
 
 /// Where the stretch that starts at `from` ends. Stretches end at multiples of the stride, so the engine's own prompt
@@ -1649,6 +1671,7 @@ priv fn note_shared_prefix(mut st: LiveState, prefill_n: u64, reused: u64) {
 /// it, and put the conversation back. A request that arrives in between simply starts from what is there.
 priv fn idle_step(mut st: LiveState) needs { BasaltCapiIndirect } {
     if st.active is .Some(_) { return }
+    if !st.capturing { close_read(mut st) }
     if st.park_due {
         park_if_due(mut st)
         st.idle_ticks = 0u32
@@ -1857,10 +1880,8 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
             }
 
             // A capture cut short leaves the session inside its prefix, which is as good a start as any.
-            if st.capturing {
-                st.capturing = false
-                end_prompt_read(st, st.live_tokens.len())
-            }
+            st.capturing = false
+            close_read(mut st)
             st.idle_ticks = 0u32
 
             // 2. Multi-turn KV + recurrent-state prefix reuse (live continuation or parked checkpoint)
@@ -2458,7 +2479,7 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                     if done.drafting is .Due { done.drafting = .None }
                     land_drafts(mut st, mut done)
                     // A client that left mid-prompt: what was read stays, and a retry goes on from there.
-                    if done.prompt.len() > 0u64 { end_prompt_read(st, st.live_tokens.len()) }
+                    close_read(mut st)
                     if done.grammar_sess is .Some(gs) {
                         gs.close()
                     }
