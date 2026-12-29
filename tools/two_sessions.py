@@ -9,6 +9,9 @@ Stop the server first: this loads the model four times (one session, two, two, o
     second slot      the same single reply with room for two sessions: what a lone request pays for that room
     taking turns     two replies, a window each in turn: no faster in total, but neither waits for the other to end
     batched          two replies in one pass over the weights
+
+Muse Glimmer's drafter only hands out trees one session at a time, and a batch reads a tree as a plain line, so its batched
+figure is a floor: the DLL would have to export the engine's draft_batch for the real one.
 """
 import argparse, ctypes as C, json, os, statistics, subprocess, sys, time
 
@@ -132,13 +135,11 @@ class Reply:
         self.out += picks[:n]
         self.pos, self.next, self.drafts = self.pos + n, picks[n - 1], []
 
-    def launch(self):
-        if self.rows > 1:
-            self.e.ok(self.e.d.basalt_session_draft_begin(self.h, I32(self.next), I64(self.pos), I32(self.rows - 1)))
-
-    def land(self):
+    def draft(self):
+        """The drafter has one result buffer for all sessions, so each block is collected before the next one starts."""
         if self.rows < 2:
             return
+        self.e.ok(self.e.d.basalt_session_draft_begin(self.h, I32(self.next), I64(self.pos), I32(self.rows - 1)))
         ids, conf, n = (I32 * 64)(), (F32 * 64)(), I32()
         self.e.ok(self.e.d.basalt_session_draft_end(self.h, ids, conf, 64, C.byref(n)))
         k = min(n.value, self.rows - 1)
@@ -156,7 +157,7 @@ class Reply:
         n, out, info = len(w), (I32 * len(w))(), DecodeOut(struct_size=C.sizeof(DecodeOut))
         e.ok(e.d.basalt_decode_window(self.h, (I32 * n)(*w), I32(n), I64(self.pos), C.byref(e.greedy), U32(DRAWN_DRAFTS if n > 1 else 0), out, I32(-1), None, C.byref(info)))
         self.took(list(out), info.n_emitted)
-        self.launch()
+        self.draft()
 
 
 def batch(e, rs):
@@ -172,7 +173,7 @@ def batch(e, rs):
         r.took(list(out[at:at + len(w)]), x.n_emitted)
         at += len(w)
     for r in rs:
-        r.launch()
+        r.draft()
 
 
 def timed(e, texts, tokens, rows, together=None):
@@ -183,44 +184,37 @@ def timed(e, texts, tokens, rows, together=None):
     t0, start = time.perf_counter(), sum(len(r.out) for r in rs)
     while all(len(r.out) < tokens for r in rs):
         if together:
-            for r in rs:
-                r.land()
             together(e, rs)
         else:
             for r in rs:
-                r.land()
                 r.step()
-    dt, made = time.perf_counter() - t0, sum(len(r.out) for r in rs) - start
-    for r in rs:
-        r.land()
-    return made / dt
+    return (sum(len(r.out) for r in rs) - start) / (time.perf_counter() - t0)
 
 
 def child(name, dll, args, sessions, tokens):
+    free = ram_available()
     e = Engine(dll, args, sessions)
-    window, out = e.desc.max_window, {"load s": e.load_s, "window": e.desc.max_window, "batch rows": e.desc.batch_rows}
+    window, out = e.desc.max_window, {"free RAM before MiB": free >> 20, "load s": e.load_s, "window": e.desc.max_window, "batch rows": e.desc.batch_rows}
     say = [prompt(name, t) for t in TOPICS]
-    timed(e, say[:1], 60, window)
+    for t in say:
+        timed(e, [t], 200, window)
     out.update(e.vram())
-
-    def put(key, *a, **k):
-        try:
-            out[key] = [timed(e, *x, *a, **k) for x in ([say[0:sessions_of(key)]], [say[2:2 + sessions_of(key)]])]
-        except RuntimeError as err:
-            out[key] = f"failed: {err}"
-    put("single", tokens, window)
+    share = max(1, min(window, (e.desc.batch_rows or 2 * window) // 2))
+    arms = {"single": (1, window, None)}
     if sessions > 1:
-        share = max(1, min(window, (e.desc.batch_rows or 2 * window) // 2))
-        put("turns", tokens, window)
-        put("batched", tokens, share, together=batch)
-        put("batched, no drafts", tokens, 1, together=batch)
+        arms.update({"turns": (2, window, None), "batched": (2, share, batch), "batched, no drafts": (2, 1, batch)})
+    # Round after round, so that a machine that speeds up or slows down does it to every arm.
+    for k in range(4):
+        for key, (n, rows, together) in arms.items():
+            if isinstance(out.get(key), str):
+                continue
+            try:
+                out.setdefault(key, []).append(timed(e, [say[(k + i) % len(say)] for i in range(n)], tokens, rows, together))
+            except RuntimeError as err:
+                out[key] = f"failed: {err}"
     out["after"] = e.vram()
     print("RESULT " + json.dumps(out), flush=True)
     e.close()
-
-
-def sessions_of(key):
-    return 1 if key == "single" else 2
 
 
 def main():
@@ -233,7 +227,10 @@ def main():
     from gpu_abba import listening, models
     dll = os.path.abspath(a.capi_dll)
     if a.child:
-        return child(a.child[0], dll, models(a)[a.child[0]][1], int(a.child[1]), a.tokens)
+        args = models(a)[a.child[0]][1]
+        if a.child[0] == "muse":   # 256K plus a second session's buffers miss a 16 GiB card by 226 MiB
+            args[args.index("--max-context") + 1] = "229376"
+        return child(a.child[0], dll, args, int(a.child[1]), a.tokens)
     if listening(8084):
         raise SystemExit("The server is still running on port 8084. Stop it first: both would not fit on the card.")
     log = open(os.path.join(REPO, "two-sessions.log"), "a", encoding="utf-8")
@@ -267,13 +264,14 @@ def main():
         mid = lambda n, k: statistics.median([v for x in got[n] if isinstance(x.get(k), list) for v in x[k]] or [0.0])
         one, room, turns, both, plain = mid(1, "single"), mid(2, "single"), mid(2, "turns"), mid(2, "batched"), mid(2, "batched, no drafts")
         say(f"\n{name:34s}{'tok/s in total':>16s}{'each reply':>12s}{'against today':>15s}")
-        for label, v, k in (("one at a time (today)", one, 1), ("a lone reply, second slot", room, 1), ("two, taking turns", turns, 2),
+        for label, v, k in (("one at a time (today)", one, 1), ("one, with room for two", room, 1), ("two, taking turns", turns, 2),
                             ("two, batched", both, 2), ("two, batched, no drafts", plain, 2)):
             say(f"{label:34s}" + (f"{v:16.1f}{v / k:12.1f}{100 * (v / one - 1):+14.0f}%" if v else f"{'failed':>16s}"))
         for k in ("used MiB", "expert slots", "window", "batch rows"):
             say(f"{k:34s}{got[1][0][k]:>16} with one slot, {got[2][0][k]} with two")
         failed |= not (turns and both)
-        say("")
+        in_load = [statistics.median(x["batched"]) / statistics.median(x["single"]) for x in got[2] if isinstance(x.get("batched"), list)]
+        say(f"{'batched against single, by load':34s}" + "  ".join(f"{x:.2f}x" for x in in_load) + "\n")
     say("DONE with failures" if failed else "DONE")
     return failed
 

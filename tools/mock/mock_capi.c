@@ -73,6 +73,7 @@ static struct BasaltModel g_model;
 enum { MOCK_SLOTS = 8 };
 static struct BasaltSession g_sess[MOCK_SLOTS];
 static int cfg_sessions = 1, n_sess;
+static const struct BasaltSession* last_draft;   /* the drafter has one result buffer: the last launch owns it */
 
 static int env_int(const char* k, int d) { const char* v = getenv(k); return v && *v ? atoi(v) : d; }
 static void busy_until(double t) { while (now_us() < t) {} }
@@ -327,12 +328,13 @@ BASALT_CAPI_EXPORT int32_t basalt_session_draft_begin(BasaltSession* s, int32_t 
         if (x % 100 < 12) d = (int32_t) (97 + x % 26);        /* a wrong draft */
         s->draft[n] = d; s->conf[n] = s->tree ? 2.0f : (x % 100 < 20 ? 0.45f : 0.96f); s->hist[at] = d;
     }
-    s->n_draft = n; s->drafting = 1; s->draft_done_us = now_us() + cfg_draft;
+    last_draft = s; s->n_draft = n; s->drafting = 1; s->draft_done_us = now_us() + cfg_draft;
     if (!cfg_async) busy_until(s->draft_done_us);
     return BASALT_OK;
 }
 BASALT_CAPI_EXPORT int32_t basalt_session_draft_end(BasaltSession* s, int32_t* ids, float* conf, int32_t cap, int32_t* n) {
     if (!s->drafting) return fail(BASALT_ERR_INTERNAL, "draft_end without a pending draft_begin");
+    if (last_draft != s) return fail(BASALT_ERR_INTERNAL, "draft_end after another session's draft_begin");
     ++S.draft_end; busy_until(s->draft_done_us); s->drafting = 0; *n = s->n_draft < cap ? s->n_draft : cap;
     memcpy(ids, s->draft, (size_t) *n * 4); memcpy(conf, s->conf, (size_t) *n * 4); return BASALT_OK;
 }
