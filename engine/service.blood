@@ -127,6 +127,12 @@ pub enum StepEvent {
         draft_windows: u64 = 0u64
     }
     Failed { message: str }
+    /// A stretch of the prompt was read and more is left; no token yet. Hosts yield here, so a client that is gone
+    /// ends the read (`cancel` + `release`) and other requests are served between stretches.
+    Prefill {
+        done_tokens: u32
+        total_tokens: u32
+    }
 }
 
 @derive(Copy)
@@ -145,6 +151,8 @@ pub service Engine {
     fn cancel(handle: u64)
     fn release(handle: u64)
     fn trim() -> TrimReport fails { EngineError }
+    /// Called about once a second while the host has nothing else to do: work that must not sit in front of a reply.
+    fn idle()
 }
 
 /// In-process C-ABI bridge into linked first-party `pkg/grammar` (`@export("bg_*")` symbols).
@@ -164,6 +172,7 @@ pub extern service BgGrammarSys {
     fn matcher_free(matcher_h: u64) = "bg_matcher_free"
     fn matcher_fill_bitmask(matcher_h: u64, mut out_bitmask: [u32]) -> i32 = "bg_matcher_fill_bitmask"
     fn matcher_accept_token(matcher_h: u64, token_id: i32) -> i32 = "bg_matcher_accept_token"
+    fn matcher_rollback(matcher_h: u64, num_tokens: u32) -> i32 = "bg_matcher_rollback"
     fn matcher_verify_draft(matcher_h: u64, draft_tokens: [i32], mut out_bitmask: [u32], mut out_accepted_count: [i32]) -> i32 = "bg_matcher_verify_draft"
 }
 
@@ -223,13 +232,22 @@ pub fn GrammarSession.accept_token(s: GrammarSession, token_id: i32) -> bool nee
     BgGrammarSys.matcher_accept_token(s.matcher_h, token_id) == 1i32
 }
 
-pub fn GrammarSession.verify_draft(
-    s: GrammarSession,
-    draft_tokens: [i32],
-    mut out_bitmask: [u32],
-    mut out_accepted: [i32],
-) -> bool needs { BgGrammarSys } {
-    BgGrammarSys.matcher_verify_draft(s.matcher_h, draft_tokens, mut out_bitmask, mut out_accepted) == 0i32
+/// Advances the matcher over the leading tokens the grammar allows and returns how many there were.
+pub fn GrammarSession.accept_prefix(s: GrammarSession, tokens: [i32]) -> u64 needs { BgGrammarSys } {
+    if tokens.len() == 0u64 { return 0u64 }
+    let no_mask: [u32; 0] = []
+    let count: [i32; 1] = [0i32]
+    if BgGrammarSys.matcher_verify_draft(s.matcher_h, tokens, mut no_mask, mut count) != 0i32 || count[0u64] <= 0i32 {
+        return 0u64
+    }
+    count[0u64].to_u64()
+}
+
+/// How many leading tokens the grammar would allow, with the matcher left where it was.
+pub fn GrammarSession.allowed_prefix(s: GrammarSession, tokens: [i32]) -> u64 needs { BgGrammarSys } {
+    let n = s.accept_prefix(tokens)
+    if n > 0u64 { let _ = BgGrammarSys.matcher_rollback(s.matcher_h, n.to_u32()) }
+    n
 }
 
 pub fn GrammarSession.close(s: GrammarSession) needs { BgGrammarSys } {
@@ -623,6 +641,7 @@ pub layer Engine.SimWithDialect(model_id: str, arch: str, chat_format: str): Eng
     fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
     fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
     fn release(handle: u64) { sim_release_from_state(state, handle) }
+    fn idle() {}
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }
         TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }
@@ -637,6 +656,7 @@ pub layer Engine.Sim(model_id: str): Engine {
     fn next_step(handle: u64) -> StepEvent { sim_next_step_from_state(state, handle) }
     fn cancel(handle: u64) { sim_cancel_from_state(state, handle) }
     fn release(handle: u64) { sim_release_from_state(state, handle) }
+    fn idle() {}
     fn trim() -> TrimReport fails { EngineError } {
         state.with { mut s => s.trim_calls += 1u64 }
         TrimReport { trimmed_mib: 0u64, rss_after_mib: 4u64 }

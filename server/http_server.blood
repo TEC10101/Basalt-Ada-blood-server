@@ -911,6 +911,7 @@ priv fn run_non_streaming(
 
     loop {
         match basalt_blood.engine.Engine.next_step(eng_h) {
+            .Prefill { .. } => ()
             .Token { text, logprobs_json, .. } => {
                 if !got_first {
                     got_first = true
@@ -1818,6 +1819,19 @@ priv fn handle_exchange_pull(
     let stop_cancelled = false
     loop {
         match basalt_blood.engine.Engine.next_step(engine_handle) {
+            .Prefill { .. } => {
+                // Nothing to say yet, but the write is what finds a closed connection.
+                out.push_bytes(b": prefill\n\n")
+                fl_box.set(ActiveFlight {
+                    request_id, engine_handle, sent_header, started_ns, first_token_ns, got_first_token,
+                    prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+                    mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done,
+                })
+                std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                    st.flights.insert(fid, move fl_box)
+                }
+                return yield_pull(rt)
+            }
             .Token { text, token_count, draft_len, drafts_offered, drafts_accepted, logprobs_json, .. } => {
                 let now_ns = std.perf.now_ns()
                 let observe_ttft = !got_first_token
@@ -2350,6 +2364,7 @@ pub layer BasaltTicker(move rt: ServerRuntime): http.Ticker needs {
     defer ServerRuntime.release(move runtime)
 
     fn on_tick(_now_ms: u64) -> http.TickAction {
+        basalt_blood.engine.Engine.idle()
         let hw = HwTelemetry.sample()
         let now_ns = std.perf.now_ns()
         let has_subs = http.SseHub.subscriber_count(SSE_TOPIC_STATE) > 0u64

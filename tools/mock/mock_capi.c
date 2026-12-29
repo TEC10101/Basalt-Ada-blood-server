@@ -75,30 +75,23 @@ static int32_t fail(int32_t rc, const char* why) { snprintf(g_err, sizeof g_err,
 
 /* ---- the model ---- */
 static uint64_t mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; return x ^ (x >> 33); }
-static const char* const PROSE = "Let me check.</think>\nThe quick brown fox jumps over the lazy dog, twice. The quick brown fox jumps over the lazy dog, twice. \xe6\x97\xa5\xe6\x9c\xac ok.";
+static const char* const THOUGHT = "Let me check.";
+static const char* const PROSE = "The quick brown fox jumps over the lazy dog, twice. The quick brown fox jumps over the lazy dog, twice. \xe6\x97\xa5\xe6\x9c\xac ok. ";
 static const char* const JSON_REPLY = "{\"name\": \"basalt\", \"count\": 42, \"tags\": [\"fast\", \"small\", \"fast\", \"small\"], \"nested\": {\"ok\": true, \"ratio\": 0.5}, \"note\": \"the quick brown fox jumps over the lazy dog\"}";
 
-/* the reply is scripted from the last prompt marker on; noise and masked draws leave the script for a token */
+/* The reply follows a script from the last <think> or </think> on. It is read against what was actually generated, so a
+   token that left the script (noise, a masked draw) costs its place in it and not the rest of the reply. */
 static int32_t script_at(const int32_t* h, int64_t n) {
-    int64_t from = n, k = 0;
-    while (from > 0 && h[from - 1] != 256) --from;        /* tokens since the last <|im_start|> (or the start) */
-    int64_t turn = 0;
-    for (int64_t i = 0; i < from; ++i) turn += h[i] == 256;
-    k = n - from - 11;                                    /* "assistant\n<think>" is 11 tokens */
-    if (k < 0) k = 0;
+    int64_t from = n;
+    while (from > 0 && h[from - 1] != 259 && h[from - 1] != 260 && h[from - 1] != 256) --from;
+    const int thinking = from > 0 && h[from - 1] == 259;
     int json = 0;
-    for (int64_t i = 0; i + 3 < from; ++i) if (h[i] == 'j' && h[i + 1] == 's' && h[i + 2] == 'o' && h[i + 3] == 'n') { json = 1; break; }
-    const char* s = json ? JSON_REPLY : PROSE;
-    int64_t len = (int64_t) strlen(s), at = 0, tok = 0;
-    if (!json && k >= 4 * len) return 257;
-    if (json && k >= len) return 257;
-    k %= len;
-    while (at < len) {                                    /* "</think>" is one token */
-        int step = strncmp(s + at, "</think>", 8) == 0 ? 8 : 1;
-        if (tok == k) return step == 8 ? 260 : (unsigned char) s[at];
-        at += step; ++tok;
-    }
-    return 257;
+    for (int64_t i = 0; i + 3 < from && !json; ++i) json = h[i] == 'j' && h[i + 1] == 's' && h[i + 2] == 'o' && h[i + 3] == 'n';
+    const char* s = thinking ? THOUGHT : json ? JSON_REPLY : PROSE;
+    const int64_t len = (int64_t) strlen(s), end = thinking || json ? len : 4 * len;
+    int64_t at = 0;
+    for (int64_t i = from; i < n; ++i) at += at + 1 < end && h[i] != (unsigned char) s[at % len] && h[i] == (unsigned char) s[(at + 1) % len] ? 2 : 1;
+    return at < end ? (unsigned char) s[at % len] : thinking ? 260 : 257;
 }
 static uint64_t tail_hash(const int32_t* h, int64_t n) {
     uint64_t x = (uint64_t) n * 0x9E3779B97F4A7C15ull;
@@ -110,6 +103,8 @@ static int32_t pick(const int32_t* h, int64_t n, const uint32_t* mask) {
     const uint64_t x = tail_hash(h, n);
     if (t < 256 && t != 257 && (int) (x % 100) < cfg_noise) t = (int32_t) (32 + (x >> 8) % 90);
     if (mask == NULL || (mask[t >> 5] >> (t & 31) & 1u)) return t;
+    t = script_at(h, n);   /* the noise was refused: the next best is what the text called for */
+    if (mask[t >> 5] >> (t & 31) & 1u) return t;
     int32_t best = -1; uint64_t bs = 0;
     for (int32_t v = 0; v < N_VOCAB; ++v) {
         if (!(mask[v >> 5] >> (v & 31) & 1u)) continue;
@@ -248,7 +243,7 @@ BASALT_CAPI_EXPORT int32_t basalt_decode_window(BasaltSession* s, const int32_t*
     if (pos != s->pos) return fail(BASALT_ERR_INTERNAL, "decode away from the session's position");
     if (n < 1 || n > cfg_window) return fail(BASALT_ERR_INTERNAL, "window wider than max_window");
     const int tree = n > 1 && s->tree && (f & BASALT_DECODE_DRAWN_DRAFTS);
-    if (tree && (n != s->n_draft + 1 || memcmp(t + 1, s->draft, (size_t) (n - 1) * 4))) return fail(BASALT_ERR_INTERNAL, "a tree window that is not the drafter's whole tree");
+    if (tree && (n > s->n_draft + 1 || memcmp(t + 1, s->draft, (size_t) (n - 1) * 4))) return fail(BASALT_ERR_INTERNAL, "a tree window whose rows are not the drafter's first nodes");
     const double t0 = now_us();
     ++S.decode; S.rows += n; s->pending = 1; s->n_win = n; s->win_pos = pos; s->win_tree = -1; memcpy(s->win_in, t, (size_t) n * 4);
     int a = 0;

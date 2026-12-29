@@ -28,6 +28,7 @@ test "Engine.Sim generates thinking and answer tokens and supports cancel" {
                     assert completion_tokens == count
                     break
                 }
+                .Prefill { .. } => ()
                 .Failed { .. } => { assert false; break }
             }
         }
