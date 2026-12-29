@@ -17,7 +17,7 @@ PORT = 8089
 EXT = ".exe" if os.name == "nt" else ""
 NEXT = os.path.join(REPO, "basalt-blood-next" + EXT)
 BASE = os.path.join(REPO, "basalt-blood-gpubase" + EXT)
-LOG = open(os.path.join(REPO, "gpu-abba.log"), "a", encoding="utf-8", errors="replace")
+LOG = os.path.join(REPO, "gpu-abba.log")
 RESULTS = os.path.join(REPO, "gpu-abba-results.log")
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["title", "summary", "steps", "tags"], "properties": {
@@ -33,8 +33,8 @@ sys.stdout.reconfigure(errors="replace")
 def say(*a):
     line = " ".join(str(x) for x in a)
     print(line, flush=True)
-    LOG.write(line + "\n")
-    LOG.flush()
+    with open(LOG, "a", encoding="utf-8", errors="replace") as f:
+        f.write(line + "\n")
 
 
 def run(cmd, cwd=REPO):

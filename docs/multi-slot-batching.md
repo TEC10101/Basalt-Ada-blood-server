@@ -1,6 +1,6 @@
 # Multi-slot continuous batching: scope and proposal
 
-Status: proposal, nothing implemented. Today `LiveEngine` runs one conversation; a second request gets `503 Busy`.
+Status: proposal, nothing implemented. Today `LiveEngine` runs one conversation; a second request waits in line.
 
 ## What is already there
 
@@ -39,4 +39,4 @@ Status: proposal, nothing implemented. Today `LiveEngine` runs one conversation;
 
 Measure before building: load Qwen4 with `max_sessions = 2` and run one stream. If single-stream decode drops by more
 than about 3%, make slots opt-in (`--max-running 2`). If two streams together do not reach 1.4x one stream, do not build
-it. The first step worth taking either way is the request queue in place of `503`.
+it. `tools/two_sessions.py` takes both numbers from the installed DLL.
