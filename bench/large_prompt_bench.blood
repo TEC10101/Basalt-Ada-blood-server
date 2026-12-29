@@ -1,0 +1,107 @@
+namespace basalt_blood.bench
+
+// Host-CPU cost of 32K-128K token agentic requests: JSON body parse + chat-template formatting,
+// and `SuffixDrafter.sync` / `propose` over long histories. All of it sits in front of the first
+// token, so these cases guard cold-conversation TTFT.
+
+/// Deterministic token stream with a code-like mix of fresh n-grams and short repeats.
+pub fn synth_prompt_tokens(n: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(n)
+    let x: u64 = 0x9E3779B97F4A7C15u64
+    while out.len() < n {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        if out.len() > 256u64 && (x & 7u64) == 0u64 {
+            // Quote 12 earlier tokens (an edited line, a repeated call signature, ...).
+            let from: u64 = (x >> 8u64) % (out.len() - 16u64)
+            for k in 0u64..12u64 {
+                if out.len() < n { out.push(out[from + k]) }
+            }
+        } else {
+            out.push(((x >> 16u64) % 151_000u64).to_i32())
+        }
+    }
+    out
+}
+
+/// Agentic OpenAI chat body of at least `target_bytes`: system prompt, 12 tools, then
+/// `user` / `assistant.tool_calls` / `tool` turns carrying escaped source code.
+pub fn synth_agentic_body(target_bytes: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(target_bytes + 8192u64)
+    b.push_str("{\"model\":\"qwen4\",\"stream\":true,\"max_tokens\":512,\"tools\":[")
+    for t in 0u64..12u64 {
+        if t > 0u64 { b.push_byte(',') }
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"tool_")
+        b.push_u64(t)
+        b.push_str("\",\"description\":\"Reads, edits or searches files in the workspace and returns the \\\"result\\\" as text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}")
+    }
+    b.push_str("],\"messages\":[{\"role\":\"system\",\"content\":\"You are a careful coding agent.\\nAlways read before you edit.\"}")
+    let turn: u64 = 0u64
+    while b.len() < target_bytes {
+        b.push_str(",{\"role\":\"user\",\"content\":\"Please refactor module ")
+        b.push_u64(turn)
+        b.push_str(".\"},{\"role\":\"assistant\",\"content\":\"Reading it first.\",\"tool_calls\":[{\"id\":\"call_")
+        b.push_u64(turn)
+        b.push_str("\",\"type\":\"function\",\"function\":{\"name\":\"tool_1\",\"arguments\":\"{\\\"path\\\":\\\"src/mod.rs\\\",\\\"limit\\\":200}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_")
+        b.push_u64(turn)
+        b.push_str("\",\"content\":\"")
+        for line in 0u64..48u64 {
+            b.push_str("    let value_")
+            b.push_u64(turn * 48u64 + line)
+            b.push_str(" = map.get(\\\"key\\\").unwrap_or(&default); // fallback\\n")
+        }
+        b.push_str("\"}")
+        turn += 1u64
+    }
+    b.push_str("]}")
+    b
+}
+
+priv fn bench_suffix_sync(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let toks = synth_prompt_tokens(n)
+    let sfx = basalt_blood.engine.SuffixDrafter.new()
+    let probe: [i32; 8] = [0i32; 8]
+    let acc: u64 = 0u64
+    while b.step() {
+        sfx.reset()
+        sfx.sync(toks.view_of())
+        acc = acc.wrapping_add(sfx.propose(7i32, mut probe).to_u64())
+    }
+    acc
+}
+
+pub fn bench_suffix_sync_32k(mut b: std.perf.Bencher) -> u64 { bench_suffix_sync(mut b, 32_768u64) }
+pub fn bench_suffix_sync_64k(mut b: std.perf.Bencher) -> u64 { bench_suffix_sync(mut b, 65_536u64) }
+pub fn bench_suffix_sync_128k(mut b: std.perf.Bencher) -> u64 { bench_suffix_sync(mut b, 131_072u64) }
+
+/// One decode round's lookup (append an accepted token, then propose) on a 128K-token history.
+pub fn bench_suffix_append_propose_128k(mut b: std.perf.Bencher) -> u64 {
+    let toks = synth_prompt_tokens(131_072u64)
+    let sfx = basalt_blood.engine.SuffixDrafter.new()
+    sfx.sync(toks.view_of())
+    let probe: [i32; 8] = [0i32; 8]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        sfx.append_one(toks[(i * 7919u64) % 131_072u64])
+        i += 1u64
+        acc = acc.wrapping_add(sfx.propose(7i32, mut probe).to_u64())
+    }
+    acc
+}
+
+priv fn bench_openai_parse(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+    let body = synth_agentic_body(bytes)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try basalt_blood.server.parse_openai_chat_ex(body.view_of(), "qwen4", .Qwen4, "", "2026-01-01")).ok() is .Some(req) {
+            acc = acc.wrapping_add(req.gen.prompt_segments.len() + req.gen.prompt.len())
+        }
+    }
+    acc
+}
+
+// ~4 bytes per token: 128 KiB / 512 KiB bodies are ~32K / ~128K token prompts.
+pub fn bench_openai_parse_template_32k(mut b: std.perf.Bencher) -> u64 { bench_openai_parse(mut b, 131_072u64) }
+pub fn bench_openai_parse_template_128k(mut b: std.perf.Bencher) -> u64 { bench_openai_parse(mut b, 524_288u64) }

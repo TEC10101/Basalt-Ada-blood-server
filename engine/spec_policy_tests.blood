@@ -118,3 +118,36 @@ test "suffix_drafter_incremental_sync_and_reset" {
     let k_none = sfx.propose(3i32, mut out)
     assert(k_none == 0i32)
 }
+
+test "SuffixDrafter keeps indexing past 65536 distinct n-grams" {
+    // Every token is distinct, so each position adds one trigram and one 8-gram. A table capped below the history
+    // drops the later ones and walks its whole width for each (seconds per sync, no proposals from the tail).
+    let n: u64 = 100_000u64
+    let toks: Vec<i32> = Vec.with_capacity<i32>(n)
+    for i in 0u64..n { toks.push(i.to_i32()) }
+    let s = SuffixDrafter.new()
+    s.sync(toks.view_of())
+    // Quote a stretch from the tail: the continuation must come from there.
+    for i in 95_000u64..95_010u64 { s.append_one(toks[i]) }
+    let out: [i32; 4] = [0i32; 4]
+    assert s.propose(4i32, mut out) == 4i32
+    assert out[0u64] == 95_010i32 && out[3u64] == 95_013i32
+    assert s.last_match == 10i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn suffix_rounds_no_alloc(mut s: SuffixDrafter, rounds: u64) -> i32 {
+    let out: [i32; 8] = [0i32; 8]
+    let acc: i32 = 0i32
+    for i in 0u64..rounds {
+        s.append_one((i % 64u64).to_i32())
+        acc += s.propose(7i32, mut out)
+    }
+    acc
+}
+
+test "SuffixDrafter append and propose allocate nothing in steady state" {
+    let s = SuffixDrafter.new()
+    for i in 0u64..512u64 { s.append_one((i % 64u64).to_i32()) }
+    assert suffix_rounds_no_alloc(mut s, 256u64) > 0i32
+}

@@ -422,7 +422,10 @@ priv const SUFFIX_WAYS: u64 = 8u64
 priv const SUFFIX_MIN_MATCH: i32 = 3i32
 priv const SUFFIX_MAX_MATCH: i32 = 32i32
 priv const SUFFIX_FIRST_CAP: u64 = 8192u64
-priv const SUFFIX_MAX_CAP: u64 = 65_536u64
+// 2^19 tokens at load factor <= 0.5, as `SuffixDrafter`'s `capacity_tokens` in suffix_drafter.cpp. The tables start at
+// SUFFIX_FIRST_CAP and double with the history, so only long conversations pay for the width. A cap a history can fill
+// makes every insert of a new n-gram walk the whole table.
+priv const SUFFIX_MAX_CAP: u64 = 1_048_576u64
 priv const SUFFIX_LONG_BIT: u32 = 0x8000_0000u32
 priv const SUFFIX_IDX_MASK: u32 = 0x7FFF_FFFFu32
 
@@ -514,8 +517,7 @@ pub fn SuffixDrafter.reset(mut s: SuffixDrafter) {
     s.cursor_next = 0u64
 }
 
-priv fn slot_push_pos(slot_in: SuffixSlot, end: u32) -> SuffixSlot {
-    let slot = slot_in
+priv fn slot_push_pos(mut slot: SuffixSlot, end: u32) {
     let w: u64 = SUFFIX_WAYS - 1u64
     while w > 0u64 {
         slot.pos[w] = slot.pos[w - 1u64]
@@ -525,7 +527,6 @@ priv fn slot_push_pos(slot_in: SuffixSlot, end: u32) -> SuffixSlot {
     if slot.n.to_u64() < SUFFIX_WAYS {
         slot.n = (slot.n.to_u64() + 1u64).to_u8()
     }
-    slot
 }
 
 priv fn table_insert_pos(
@@ -539,14 +540,14 @@ priv fn table_insert_pos(
     let idx: u64 = key & mask
     let probes: u64 = 0u64
     while probes <= mask {
-        let cur = tbl[idx]
-        if cur.key == key {
-            tbl[idx] = slot_push_pos(cur, end)
+        let k: u64 = tbl[idx].key
+        if k == key {
+            slot_push_pos(mut tbl[idx], end)
             return false
         }
-        if cur.key == 0u64 {
-            let fresh = SuffixSlot { key, pos: [0u32; 8], n: 0u8 }
-            tbl[idx] = slot_push_pos(fresh, end)
+        if k == 0u64 {
+            tbl[idx].key = key
+            slot_push_pos(mut tbl[idx], end)
             let tag: u32 = if is_long { idx.to_u32() | SUFFIX_LONG_BIT } else { idx.to_u32() }
             dirty.push(tag)
             return true
