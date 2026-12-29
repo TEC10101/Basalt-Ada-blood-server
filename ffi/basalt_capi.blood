@@ -786,9 +786,6 @@ priv fn is_stop_token(st: LiveState, tok: i32) -> bool {
     for i in 0u64..n {
         if st.vocab.eos_ids[i] == tok { return true }
     }
-    if st.vocab.turn_token_id >= 0i32 && tok == st.vocab.turn_token_id {
-        return true
-    }
     for i in 0u64..st.extra_stop_count {
         if st.extra_stop_ids[i] == tok { return true }
     }
