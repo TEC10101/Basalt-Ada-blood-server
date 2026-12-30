@@ -188,9 +188,10 @@ Key runtime wins behind the release-build numbers: SIMD `find_byte` zero-copy fa
 - **Build toolchain:** [Blood](https://github.com/anomalyco/blood) `0.0.25` with Clang 16+ (and MSVC Build Tools + Windows SDK on Windows x64).
 - **Runtime (GPU mode):**
   - NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series) with CUDA 13 runtime (`cublas64_13.dll`, `cublasLt64_13.dll`).
-  - `basalt_capi.dll` built from the Basalt-Ada C-ABI bridge (`ABI v1`).
+  - `basalt_capi.dll` built from [Basalt-Ada-capi](https://github.com/TEC10101/Basalt-Ada-capi) (our fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) with the C11 ABI bridge — see [docs/capi-bridge.md](https://github.com/TEC10101/Basalt-Ada-capi/blob/feat/blood-capi-bridge/docs/capi-bridge.md)). A separate checkout of stock `Basalt-Ada` is **not** required.
+  - Optional: `basalt_peer_sm61.dll` (also built from [Basalt-Ada-capi](https://github.com/TEC10101/Basalt-Ada-capi)) if pairing a Pascal `sm_61` peer GPU (e.g. GTX 1080 Ti) alongside an Ada primary GPU via `--gpu 0,1 --gpu-mode peer`.
   - A `.basalt` model pack (e.g. `Qwen4-35B-A3B-NVFP4.basalt`).
-  - Optional: Basalt-Ada's `serve/web` directory for the Web UI (`--web-dir`).
+  - Optional: `Basalt-Ada-capi/serve/web` for the built-in Web UI (`--web-dir`).
 
 ---
 
@@ -235,12 +236,15 @@ blood build basalt_blood.main --opt 3 --lto thin -o basalt-blood.exe
 # Maximum throughput when >= 36 GiB free system RAM is available (pins both PLE table and off-card experts):
 .\run-blood-server.ps1 -Port 8084 -Kv k8v5 -PleIo ram -VramReserveMib 500 -Spec 0
 
+# Multi-GPU peer mode (e.g. RTX 4080 16 GiB + GTX 1080 Ti 11 GiB via basalt_peer_sm61.dll):
+.\run-blood-server.ps1 -Port 8084 -Kv k8v5 -PleIo direct -VramReserveMib 768 -Spec 0 -Gpu "0,1" -GpuMode "peer" -PeerReserveMib 256
+
 # Or invoke the binary directly with explicit paths:
 .\basalt-blood.exe `
   --host 127.0.0.1 --port 8084 `
   --model path\to\Qwen4-35B-A3B-NVFP4.basalt `
-  --capi-dll path\to\basalt_capi.dll `
-  --web-dir path\to\Basalt-Ada\serve\web `
+  --capi-dll path\to\Basalt-Ada-capi\bin\basalt_capi.dll `
+  --web-dir path\to\Basalt-Ada-capi\serve\web `
   --max-context 32768 --kv k8v5 --ple-io direct --vram-reserve-mib 500 --spec 0 --resident-experts
 ```
 

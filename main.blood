@@ -19,6 +19,10 @@ priv struct CliOpts {
     kv_floor: i64 = 0i64
     pool_workers: i32 = 0i32
     draft_experts: i32 = 0i32
+    peer_reserve_mib: i32 = 0i32
+    gpu_spec: str = ""
+    gpu_mode: str = ""
+    gpu_share: str = ""
     expert_profile: str = ""
     prefill_stride: i64 = -1i64
     max_running: i32 = 1i32
@@ -107,6 +111,18 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         } else if a == "--draft-experts" && i + 1u64 < args.len() {
             opts.draft_experts = (std.num.parse_i64(args[i + 1u64]) ?? 0i64).to_i32()
             i += 2u64
+        } else if a == "--gpu" && i + 1u64 < args.len() {
+            opts.gpu_spec = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--gpu-mode" && i + 1u64 < args.len() {
+            opts.gpu_mode = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--gpu-share" && i + 1u64 < args.len() {
+            opts.gpu_share = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--peer-reserve-mib" && i + 1u64 < args.len() {
+            opts.peer_reserve_mib = (std.num.parse_i64(args[i + 1u64]) ?? 0i64).to_i32()
+            i += 2u64
         } else if a == "--max-running" && i + 1u64 < args.len() {
             let n: i64 = std.num.parse_i64(args[i + 1u64]) ?? 1i64
             opts.max_running = if n < 1i64 { 1i32 } else if n > 8i64 { 8i32 } else { n.to_i32() }
@@ -134,7 +150,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn usage_text() -> str {
-    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --ablate FILE           Runtime abliteration_edit.safetensors path (default: off)\n  --kv-resident N         KV positions kept in VRAM (default: 0 = all)\n  --kv-floor N            Elastic KV floor in positions (default: 0 = elastic, -1 = hold the full context)\n  --pool-workers N        CPU expert pool workers (default: 0 = auto)\n  --draft-experts N       Experts kept for the drafter (default: 0 = engine default)\n  --expert-profile FILE   Expert usage profile (default: shipped profile)\n  --prefill-stride N      Read long prompts N tokens at a time so disconnects cancel them (default: 8192, or 0 = off for expert models)\n  --max-running N         Replies decoded at once, 1 to 8; the next requests wait in line (default: 1)\n  --no-prefix-capture     Do not cache shared prompt prefixes while idle\n  --no-grammar-spec       No speculative decoding under JSON / grammar constraints\n  --arch ARCH             Simulated architecture id for --sim (default: qwen4exp)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
+    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --ablate FILE           Runtime abliteration_edit.safetensors path (default: off)\n  --kv-resident N         KV positions kept in VRAM (default: 0 = all)\n  --kv-floor N            Elastic KV floor in positions (default: 0 = elastic, -1 = hold the full context)\n  --pool-workers N        CPU expert pool workers (default: 0 = auto)\n  --draft-experts N       Experts kept for the drafter (default: 0 = engine default)\n  --gpu SPEC              GPU selection, e.g. 0, 0,1, or all (default: 0)\n  --gpu-mode MODE         Multi-GPU mode: peer, split, or tensor (default: single GPU)\n  --gpu-share SHARES      Relative GPU shares, e.g. 3,1 (default: auto)\n  --peer-reserve-mib N    VRAM reserved free on peer GPU in MiB (default: 600)\n  --expert-profile FILE   Expert usage profile (default: shipped profile)\n  --prefill-stride N      Read long prompts N tokens at a time so disconnects cancel them (default: 8192, or 0 = off for expert models)\n  --max-running N         Replies decoded at once, 1 to 8; the next requests wait in line (default: 1)\n  --no-prefix-capture     Do not cache shared prompt prefixes while idle\n  --no-grammar-spec       No speculative decoding under JSON / grammar constraints\n  --arch ARCH             Simulated architecture id for --sim (default: qwen4exp)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
 }
 
 pub fn main() -> u8 {
@@ -279,6 +295,10 @@ pub fn main() -> u8 {
                 kv_floor: opts.kv_floor,
                 pool_workers: opts.pool_workers,
                 draft_experts: opts.draft_experts,
+                peer_reserve_mib: opts.peer_reserve_mib,
+                gpu_spec: opts.gpu_spec,
+                gpu_mode: opts.gpu_mode,
+                gpu_share: opts.gpu_share,
                 expert_profile: opts.expert_profile,
                 prefill_stride: opts.prefill_stride,
                 prefix_capture: opts.prefix_capture,

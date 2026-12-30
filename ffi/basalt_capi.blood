@@ -742,6 +742,10 @@ pub struct LiveConfig {
     pub kv_floor: i64 = 0i64
     pub pool_workers: i32 = 0i32
     pub draft_experts: i32 = 0i32
+    pub peer_reserve_mib: i32 = 0i32
+    pub gpu_spec: str = ""
+    pub gpu_mode: str = ""
+    pub gpu_share: str = ""
     pub expert_profile: str = ""
     /// Prompt tokens read per `next_step` before yielding (`0` reads a prompt in one call, negative picks by model).
     pub prefill_stride: i64 = -1i64
@@ -1049,6 +1053,18 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
             fail CapiLoadError { message: "--ablate path exceeds 511-byte BasaltLoadOpts limit" }
         }
         copy_str_into_fixed(cfg.ablate_file, mut opts.ablate_file)
+    }
+    if cfg.peer_reserve_mib > 0i32 {
+        opts.peer_reserve_mib = cfg.peer_reserve_mib
+    }
+    if !cfg.gpu_spec.is_empty() {
+        copy_str_into_fixed(cfg.gpu_spec, mut opts.gpu_spec)
+    }
+    if !cfg.gpu_mode.is_empty() {
+        copy_str_into_fixed(cfg.gpu_mode, mut opts.gpu_mode)
+    }
+    if !cfg.gpu_share.is_empty() {
+        copy_str_into_fixed(cfg.gpu_share, mut opts.gpu_share)
     }
 
     let model_cell = U64Cell { value: 0u64 }

@@ -13,7 +13,7 @@ param(
     [string]$BindHost = "127.0.0.1",
     [string]$Model = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada\models\Qwen4-35B-A3B-NVFP4.basalt"),
     [string]$CapiDll = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada-capi\bin\basalt_capi.dll"),
-    [string]$WebDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada\serve\web"),
+    [string]$WebDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada-capi\serve\web"),
     [int]$MaxContext = 32768,
     [string]$Kv = "int8",
     [string]$PleIo = "direct",
@@ -22,6 +22,10 @@ param(
     [int]$Spec = 0,
     # Replies decoded at once (1 to 8); the next requests wait in line.
     [int]$MaxRunning = 1,
+    [string]$Gpu = "",
+    [string]$GpuMode = "",
+    [string]$GpuShare = "",
+    [int]$PeerReserveMib = 0,
     [string]$Ablate = "",
     [switch]$NoResidentExperts,
     [switch]$Abliterated,
@@ -76,6 +80,18 @@ if ($Sim) {
     }
     if ($Ablate) {
         $argsList += @("--ablate", $Ablate)
+    }
+    if ($Gpu) {
+        $argsList += @("--gpu", $Gpu)
+    }
+    if ($GpuMode) {
+        $argsList += @("--gpu-mode", $GpuMode)
+    }
+    if ($GpuShare) {
+        $argsList += @("--gpu-share", $GpuShare)
+    }
+    if ($PeerReserveMib -gt 0) {
+        $argsList += @("--peer-reserve-mib", "$PeerReserveMib")
     }
 }
 
