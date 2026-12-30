@@ -1,6 +1,6 @@
 # Basalt-Ada-blood
 
-A native, Python-free OpenAI- and Anthropic-compatible LLM inference server written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`) for [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (the NVIDIA Ada Lovelace `sm_89` fork of [Basalt](https://basaltllm.com)).
+A native, Python-free OpenAI- and Anthropic-compatible LLM inference server written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`) for [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (the NVIDIA Ada Lovelace `sm_89` fork of [Basalt](https://basaltllm.com)).
 
 `basalt-blood` replaces the Python HTTP server and subprocess pipe IPC with a single compiled native binary (`~3.66 MB` with `--lto full`, `~4 MiB` idle RSS) that loads `basalt_capi.dll` directly in-process via C FFI, serves Basalt-Ada's Web UI and live NVML telemetry, and streams responses with zero steady-state heap allocations on the SSE hot path.
 
@@ -142,7 +142,7 @@ Key runtime wins behind the release-build numbers: SIMD `find_byte` zero-copy fa
 
 ```text
 .
-├── package.blood                 # Blood 0.0.25 package manifest & FFI declarations
+├── package.blood                 # Blood 0.0.27 package manifest & FFI declarations
 ├── package.lock                  # Locked Blood standard package dependencies
 ├── main.blood                    # CLI entry point (--model, --capi-dll, --sim, --bench-loopback)
 ├── run-blood-server.ps1          # PowerShell launcher for Windows x64
@@ -185,7 +185,7 @@ Key runtime wins behind the release-build numbers: SIMD `find_byte` zero-copy fa
 
 ## Prerequisites
 
-- **Build toolchain:** [Blood](https://github.com/anomalyco/blood) `0.0.25` with Clang 16+ (and MSVC Build Tools + Windows SDK on Windows x64).
+- **Build toolchain:** [Blood](https://github.com/anomalyco/blood) `0.0.27` with Clang 16+ (and MSVC Build Tools + Windows SDK on Windows x64).
 - **Runtime (GPU mode):**
   - NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series) with CUDA 13 runtime (`cublas64_13.dll`, `cublasLt64_13.dll`).
   - `basalt_capi.dll` built from [Basalt-Ada-capi](https://github.com/TEC10101/Basalt-Ada-capi) (our fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) with the C11 ABI bridge — see [docs/capi-bridge.md](https://github.com/TEC10101/Basalt-Ada-capi/blob/feat/blood-capi-bridge/docs/capi-bridge.md)). A separate checkout of stock `Basalt-Ada` is **not** required.
@@ -203,9 +203,6 @@ blood check --all-errors
 blood test
 blood lint
 blood bench
-
-# Fast inner-loop development check (optional resident compiler daemon, ~14% faster warm checks)
-$env:BLOOD_DAEMON = "1"; blood check
 
 # Build optimized release binary (full LTO shrinks binary by ~190 KB and improves cross-module inlining)
 blood build basalt_blood.main --opt 3 --lto full -o basalt-blood.exe
