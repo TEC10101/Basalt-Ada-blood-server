@@ -80,8 +80,22 @@ pub struct SamplingParams {
     pub repeat_penalty: f32 = 1.0f32
     pub presence_penalty: f32 = 0.0f32
     pub frequency_penalty: f32 = 0.0f32
+    pub penalty_last_n: i32 = 64i32
     pub seed: u64 = 0u64
     pub max_tokens: u32 = 512u32
+}
+
+/// Server-wide sampling defaults applied when a client request omits a field.
+@derive(Copy)
+pub struct SamplingDefaults {
+    pub temperature: f32 = 0.7f32
+    pub top_p: f32 = 0.95f32
+    pub top_k: i32 = 40i32
+    pub min_p: f32 = 0.05f32
+    pub repeat_penalty: f32 = 1.0f32
+    pub presence_penalty: f32 = 0.0f32
+    pub frequency_penalty: f32 = 0.0f32
+    pub penalty_last_n: i32 = 64i32
 }
 
 pub enum GrammarSpec {

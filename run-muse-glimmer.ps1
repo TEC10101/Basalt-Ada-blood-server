@@ -1,27 +1,35 @@
 <#
 .SYNOPSIS
     Launches Muse Glimmer 1.5 30B STQ (16 GiB all-in VRAM + DFlash 2) on the native Blood server (zero Python).
-    Defaults to STQ-2.50bpw-Attn3.00 with 256K int8 KV + DFlash 2 (--spec 16) + runtime abliteration.
+    Defaults to STQ-3.00bpw-Attn3.50 with 128K int8 KV + DFlash 2 (--spec 16) + runtime abliteration + anti-loop sampling defaults.
 .EXAMPLE
-    .\run-muse-glimmer.ps1                                          # 2.50bpw, 256K int8, DFlash 2, abliterated
-    .\run-muse-glimmer.ps1 -MaxContext 393216 -Kv nvfp4             # 2.50bpw, 384K nvfp4, DFlash 2, abliterated
-    .\run-muse-glimmer.ps1 -Pack 3.00 -MaxContext 131072 -Kv nvfp4  # 3.00bpw, 128K nvfp4, DFlash 2, abliterated
-    .\run-muse-glimmer.ps1 -NoAblate                                # base Muse Glimmer 1.5 without abliteration
+    .\run-muse-glimmer.ps1                                                              # 3.00bpw, 128K int8, DFlash 2, abliterated
+    .\run-muse-glimmer.ps1 -Pack 3.00 -MaxContext 131072 -Kv nvfp4 -VramReserveMib 200  # 3.00bpw, 128K nvfp4, DFlash 2 (needs ~14.5 GiB free)
+    .\run-muse-glimmer.ps1 -Pack 2.50 -MaxContext 163840 -Kv int8 -Spec 16              # 2.50bpw, 160K int8, DFlash 2 (fits with heavy desktop VRAM)
+    .\run-muse-glimmer.ps1 -Pack 2.50 -MaxContext 262144 -Kv nvfp4 -Spec 16             # 2.50bpw, 256K nvfp4, DFlash 2
+    .\run-muse-glimmer.ps1 -NoAblate                                                    # base Muse Glimmer 1.5 without abliteration
 #>
 [CmdletBinding()]
 param(
     [int]$Port = 8084,
     [string]$BindHost = "127.0.0.1",
     [ValidateSet("2.50", "3.00")]
-    [string]$Pack = "2.50",
+    [string]$Pack = "3.00",
     [string]$Model = "",
     [string]$AblateFile = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada\models\muse-glimmer-1.5-abliteration\abliteration_edit.safetensors"),
     [string]$CapiDll = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada-capi\bin\basalt_capi.dll"),
     [string]$WebDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "Basalt-Ada\serve\web"),
-    [int]$MaxContext = 262144,
+    [int]$MaxContext = 131072,
     [string]$Kv = "int8",
     [int]$VramReserveMib = 300,
     [int]$Spec = 16,
+    [double]$Temperature = 0.8,
+    [double]$TopP = 0.95,
+    [int]$TopK = 40,
+    [double]$MinP = 0.0,
+    [double]$PresencePenalty = 0.25,
+    [double]$RepeatPenalty = 1.0,
+    [int]$PenaltyLastN = 1024,
     [switch]$NoAblate
 )
 
@@ -68,6 +76,13 @@ $argsList = @(
     "--kv", $Kv,
     "--vram-reserve-mib", "$VramReserveMib",
     "--spec", "$Spec",
+    "--temperature", "$Temperature",
+    "--top-p", "$TopP",
+    "--top-k", "$TopK",
+    "--min-p", "$MinP",
+    "--presence-penalty", "$PresencePenalty",
+    "--repeat-penalty", "$RepeatPenalty",
+    "--penalty-last-n", "$PenaltyLastN",
     "--no-resident-experts"
 )
 if ($WebDir -and (Test-Path $WebDir)) {
@@ -80,6 +95,6 @@ if (-not $NoAblate) {
     $argsList += @("--ablate", $AblateFile)
 }
 
-Write-Host "Starting $(Split-Path -Leaf $exe) (Muse Glimmer 1.5 STQ ${Pack}bpw$(if (-not $NoAblate) {' + abliterated'}), ctx=${MaxContext}, kv=${Kv}, spec=${Spec}) on http://${BindHost}:${Port}"
+Write-Host "Starting $(Split-Path -Leaf $exe) (Muse Glimmer 1.5 STQ ${Pack}bpw$(if (-not $NoAblate) {' + abliterated'}), ctx=${MaxContext}, kv=${Kv}, spec=${Spec}, temp=${Temperature}, min_p=${MinP}, pres=${PresencePenalty}/${PenaltyLastN}) on http://${BindHost}:${Port}"
 & $exe @argsList
 exit $LASTEXITCODE

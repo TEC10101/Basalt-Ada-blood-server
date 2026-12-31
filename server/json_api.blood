@@ -657,6 +657,40 @@ pub fn render_apply_template_json(
     }
 }
 
+priv fn parse_sampling(
+    root: std.json.Cursor,
+    defs: basalt_blood.engine.SamplingDefaults,
+    max_tokens: u32,
+    anthropic: bool,
+) -> basalt_blood.engine.SamplingParams fails { std.json.Bad } {
+    let req_temp = root.opt_f64("temperature")?
+    let temp_f64: f64 = req_temp ?? defs.temperature.to_f64()
+    // Match Basalt-Ada: explicit greedy (`temperature <= 0`) does not inherit server-default penalties.
+    let greedy_req = temp_f64 <= 0.0
+    let req_rep: Option<f64> = match root.opt_f64("repeat_penalty")? {
+        .Some(v) => .Some(v)
+        .None => root.opt_f64("repetition_penalty")?
+    }
+    let req_pres = root.opt_f64("presence_penalty")?
+    let req_freq = root.opt_f64("frequency_penalty")?
+    let req_pln = root.opt_i64("penalty_last_n")?
+    let def_min_p: f64 = if anthropic && defs.min_p == 0.05f32 { 0.0 } else { defs.min_p.to_f64() }
+    let pln_raw: i64 = req_pln ?? defs.penalty_last_n.to_i64()
+    let pln_clamped: i32 = if pln_raw < 0i64 { 0i32 } else if pln_raw > 4096i64 { 4096i32 } else { pln_raw.to_i32() }
+    basalt_blood.engine.SamplingParams {
+        temperature: temp_f64.to_f32(),
+        top_p: (root.opt_f64("top_p")? ?? defs.top_p.to_f64()).to_f32(),
+        top_k: (root.opt_i64("top_k")? ?? defs.top_k.to_i64()).to_i32(),
+        min_p: (root.opt_f64("min_p")? ?? def_min_p).to_f32(),
+        repeat_penalty: (req_rep ?? (if greedy_req { 1.0 } else { defs.repeat_penalty.to_f64() })).to_f32(),
+        presence_penalty: (req_pres ?? (if greedy_req { 0.0 } else { defs.presence_penalty.to_f64() })).to_f32(),
+        frequency_penalty: (req_freq ?? (if greedy_req { 0.0 } else { defs.frequency_penalty.to_f64() })).to_f32(),
+        penalty_last_n: pln_clamped,
+        seed: root.opt_u64("seed")? ?? 0u64,
+        max_tokens,
+    }
+}
+
 /// Parses OpenAI `POST /v1/chat/completions` JSON body trap-free using `std.json.Cursor`.
 pub fn parse_openai_chat(
     body: [u8],
@@ -672,6 +706,24 @@ pub fn parse_openai_chat_ex(
     chat_format: basalt_blood.chat.ChatFormat,
     hytk_suffix: str,
     default_date: str,
+) -> ParsedRequest fails { ApiError } {
+    parse_openai_chat_with_defaults(
+        body,
+        default_model,
+        chat_format,
+        hytk_suffix,
+        default_date,
+        basalt_blood.engine.SamplingDefaults {},
+    )?
+}
+
+pub fn parse_openai_chat_with_defaults(
+    body: [u8],
+    default_model: str,
+    chat_format: basalt_blood.chat.ChatFormat,
+    hytk_suffix: str,
+    default_date: str,
+    defaults: basalt_blood.engine.SamplingDefaults,
 ) -> ParsedRequest fails { ApiError } {
     try {
         let body_root = std.json.Cursor.new(body)
@@ -738,17 +790,7 @@ pub fn parse_openai_chat_ex(
         let prompt = prompt_buf.to_str() ?? ""
 
         let raw_max: i64 = root.opt_i64("max_completion_tokens")? ?? (root.opt_i64("max_tokens")? ?? 2048i64)
-        let sp = basalt_blood.engine.SamplingParams {
-            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
-            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
-            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
-            min_p: (root.opt_f64("min_p")? ?? 0.05).to_f32(),
-            repeat_penalty: (root.opt_f64("repeat_penalty")? ?? 1.0).to_f32(),
-            presence_penalty: (root.opt_f64("presence_penalty")? ?? 0.0).to_f32(),
-            frequency_penalty: (root.opt_f64("frequency_penalty")? ?? 0.0).to_f32(),
-            seed: root.opt_u64("seed")? ?? 0u64,
-            max_tokens: clamp_max_tokens(raw_max, 2048u32),
-        }
+        let sp = parse_sampling(root, defaults, clamp_max_tokens(raw_max, 2048u32), false)?
 
         ParsedRequest {
             kind: .OpenAiChat,
@@ -781,7 +823,15 @@ pub fn parse_openai_chat_ex(
 }
 
 /// Parses OpenAI `POST /v1/completions` JSON body trap-free.
-pub fn parse_openai_completion(body: [u8], default_model: str) -> ParsedRequest fails { ApiError } {
+priv fn parse_openai_completion(body: [u8], default_model: str) -> ParsedRequest fails { ApiError } {
+    parse_openai_completion_with_defaults(body, default_model, basalt_blood.engine.SamplingDefaults {})?
+}
+
+pub fn parse_openai_completion_with_defaults(
+    body: [u8],
+    default_model: str,
+    defaults: basalt_blood.engine.SamplingDefaults,
+) -> ParsedRequest fails { ApiError } {
     try {
         let root = std.json.Cursor.new(body)
         if !(root.kind()? is .Object) {
@@ -794,17 +844,7 @@ pub fn parse_openai_completion(body: [u8], default_model: str) -> ParsedRequest 
         }
         let prompt = extract_content_text(pc)?
         let raw_max: i64 = root.opt_i64("max_tokens")? ?? 256i64
-        let sp = basalt_blood.engine.SamplingParams {
-            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
-            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
-            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
-            min_p: (root.opt_f64("min_p")? ?? 0.05).to_f32(),
-            repeat_penalty: (root.opt_f64("repeat_penalty")? ?? 1.0).to_f32(),
-            presence_penalty: (root.opt_f64("presence_penalty")? ?? 0.0).to_f32(),
-            frequency_penalty: (root.opt_f64("frequency_penalty")? ?? 0.0).to_f32(),
-            seed: root.opt_u64("seed")? ?? 0u64,
-            max_tokens: clamp_max_tokens(raw_max, 256u32),
-        }
+        let sp = parse_sampling(root, defaults, clamp_max_tokens(raw_max, 256u32), false)?
         let stop = parse_stop_list(root, "stop", 4u64)?
         ParsedRequest {
             kind: .OpenAiCompletion,
@@ -839,12 +879,30 @@ pub fn parse_anthropic_messages(
     parse_anthropic_messages_ex(body, default_model, chat_format, "", "")?
 }
 
-pub fn parse_anthropic_messages_ex(
+priv fn parse_anthropic_messages_ex(
     body: [u8],
     default_model: str,
     chat_format: basalt_blood.chat.ChatFormat,
     hytk_suffix: str,
     default_date: str,
+) -> ParsedRequest fails { ApiError } {
+    parse_anthropic_messages_with_defaults(
+        body,
+        default_model,
+        chat_format,
+        hytk_suffix,
+        default_date,
+        basalt_blood.engine.SamplingDefaults {},
+    )?
+}
+
+pub fn parse_anthropic_messages_with_defaults(
+    body: [u8],
+    default_model: str,
+    chat_format: basalt_blood.chat.ChatFormat,
+    hytk_suffix: str,
+    default_date: str,
+    defaults: basalt_blood.engine.SamplingDefaults,
 ) -> ParsedRequest fails { ApiError } {
     try {
         let body_root = std.json.Cursor.new(body)
@@ -1015,17 +1073,7 @@ pub fn parse_anthropic_messages_ex(
         )
         let prompt = prompt_buf.to_str() ?? ""
         let raw_max: i64 = root.opt_i64("max_tokens")? ?? 1024i64
-        let sp = basalt_blood.engine.SamplingParams {
-            temperature: (root.opt_f64("temperature")? ?? 0.7).to_f32(),
-            top_p: (root.opt_f64("top_p")? ?? 0.95).to_f32(),
-            top_k: (root.opt_i64("top_k")? ?? 40i64).to_i32(),
-            min_p: 0.0f32,
-            repeat_penalty: 1.0f32,
-            presence_penalty: 0.0f32,
-            frequency_penalty: 0.0f32,
-            seed: 0u64,
-            max_tokens: clamp_max_tokens(raw_max, 1024u32),
-        }
+        let sp = parse_sampling(root, defaults, clamp_max_tokens(raw_max, 1024u32), true)?
         let stop = parse_stop_list(root, "stop_sequences", 0u64)?
         ParsedRequest {
             kind: .AnthropicMessages,

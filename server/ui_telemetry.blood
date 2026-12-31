@@ -1309,10 +1309,35 @@ priv fn format_v1_status_json(ui: UiTelemetryState, info: basalt_blood.engine.Mo
 }
 
 priv fn format_props_json(info: basalt_blood.engine.ModelInfo) -> str {
+    format_props_json_with_defaults(info, basalt_blood.engine.SamplingDefaults {})
+}
+
+priv fn format_props_json_with_defaults(
+    info: basalt_blood.engine.ModelInfo,
+    defs: basalt_blood.engine.SamplingDefaults,
+) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
     b.push_str("{\"default_generation_settings\":{\"n_ctx\":")
     b.push_u64(info.context_length)
-    b.push_str(",\"params\":{\"temperature\":0.7,\"top_p\":0.95,\"top_k\":40,\"min_p\":0.05,\"n_predict\":-1}},\"total_slots\":1,\"model_alias\":")
+    b.push_str(",\"params\":{\"temperature\":")
+    push_f64_3(mut b, defs.temperature.to_f64())
+    b.push_str(",\"top_p\":")
+    push_f64_3(mut b, defs.top_p.to_f64())
+    b.push_str(",\"top_k\":")
+    b.push_i64(defs.top_k.to_i64())
+    b.push_str(",\"min_p\":")
+    push_f64_3(mut b, defs.min_p.to_f64())
+    b.push_str(",\"repeat_penalty\":")
+    push_f64_3(mut b, defs.repeat_penalty.to_f64())
+    b.push_str(",\"presence_penalty\":")
+    push_f64_3(mut b, defs.presence_penalty.to_f64())
+    b.push_str(",\"frequency_penalty\":")
+    push_f64_3(mut b, defs.frequency_penalty.to_f64())
+    b.push_str(",\"penalty_last_n\":")
+    b.push_i64(defs.penalty_last_n.to_i64())
+    b.push_str(",\"n_predict\":-1}},\"total_slots\":")
+    b.push_u64(if info.seats > 0u32 { info.seats.to_u64() } else { 1u64 })
+    b.push_str(",\"model_alias\":")
     std.json.push_str(mut b, info.model_id)
     b.push_str(",\"chat_template\":\"\",\"modalities\":{\"vision\":false,\"video\":false},\"models_autoload\":false,\"is_sleeping\":false,\"chat_template_caps\":{},\"build_info\":\"basalt ")
     b.push_str(UI_BUILD_VERSION)

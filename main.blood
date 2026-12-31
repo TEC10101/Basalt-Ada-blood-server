@@ -28,6 +28,14 @@ priv struct CliOpts {
     max_running: i32 = 1i32
     prefix_capture: bool = true
     grammar_spec: bool = true
+    default_temperature: f32 = 0.7f32
+    default_top_p: f32 = 0.95f32
+    default_top_k: i32 = 40i32
+    default_min_p: f32 = 0.05f32
+    default_repeat_penalty: f32 = 1.0f32
+    default_presence_penalty: f32 = 0.0f32
+    default_frequency_penalty: f32 = 0.0f32
+    default_penalty_last_n: i32 = 64i32
     sim_arch: str = "qwen4exp"
     sim_mode: bool = false
     bench_loopback: bool = false
@@ -139,6 +147,31 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         } else if a == "--no-grammar-spec" {
             opts.grammar_spec = false
             i += 1u64
+        } else if a == "--temperature" && i + 1u64 < args.len() {
+            opts.default_temperature = (std.num.parse_f64(args[i + 1u64]) ?? 0.7).to_f32()
+            i += 2u64
+        } else if a == "--top-p" && i + 1u64 < args.len() {
+            opts.default_top_p = (std.num.parse_f64(args[i + 1u64]) ?? 0.95).to_f32()
+            i += 2u64
+        } else if a == "--top-k" && i + 1u64 < args.len() {
+            opts.default_top_k = (std.num.parse_i64(args[i + 1u64]) ?? 40i64).to_i32()
+            i += 2u64
+        } else if a == "--min-p" && i + 1u64 < args.len() {
+            opts.default_min_p = (std.num.parse_f64(args[i + 1u64]) ?? 0.05).to_f32()
+            i += 2u64
+        } else if (a == "--repeat-penalty" || a == "--repetition-penalty") && i + 1u64 < args.len() {
+            opts.default_repeat_penalty = (std.num.parse_f64(args[i + 1u64]) ?? 1.0).to_f32()
+            i += 2u64
+        } else if a == "--presence-penalty" && i + 1u64 < args.len() {
+            opts.default_presence_penalty = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if a == "--frequency-penalty" && i + 1u64 < args.len() {
+            opts.default_frequency_penalty = (std.num.parse_f64(args[i + 1u64]) ?? 0.0).to_f32()
+            i += 2u64
+        } else if a == "--penalty-last-n" && i + 1u64 < args.len() {
+            let n = std.num.parse_i64(args[i + 1u64]) ?? 64i64
+            opts.default_penalty_last_n = if n < 0i64 { 0i32 } else if n > 4096i64 { 4096i32 } else { n.to_i32() }
+            i += 2u64
         } else if a == "--arch" && i + 1u64 < args.len() {
             opts.sim_arch = args[i + 1u64].clone()
             i += 2u64
@@ -150,7 +183,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn usage_text() -> str {
-    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --ablate FILE           Runtime abliteration_edit.safetensors path (default: off)\n  --kv-resident N         KV positions kept in VRAM (default: 0 = all)\n  --kv-floor N            Elastic KV floor in positions (default: 0 = elastic, -1 = hold the full context)\n  --pool-workers N        CPU expert pool workers (default: 0 = auto)\n  --draft-experts N       Experts kept for the drafter (default: 0 = engine default)\n  --gpu SPEC              GPU selection, e.g. 0, 0,1, or all (default: 0)\n  --gpu-mode MODE         Multi-GPU mode: peer, split, or tensor (default: single GPU)\n  --gpu-share SHARES      Relative GPU shares, e.g. 3,1 (default: auto)\n  --peer-reserve-mib N    VRAM reserved free on peer GPU in MiB (default: 600)\n  --expert-profile FILE   Expert usage profile (default: shipped profile)\n  --prefill-stride N      Read long prompts N tokens at a time so disconnects cancel them (default: 8192, or 0 = off for expert models)\n  --max-running N         Replies decoded at once, 1 to 8; the next requests wait in line (default: 1)\n  --no-prefix-capture     Do not cache shared prompt prefixes while idle\n  --no-grammar-spec       No speculative decoding under JSON / grammar constraints\n  --arch ARCH             Simulated architecture id for --sim (default: qwen4exp)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
+    "basalt-blood v0.1.0 (Native Blood Server for Basalt-Ada)\nUsage: basalt-blood [OPTIONS]\n  --model PATH            .basalt model pack path\n  --capi-dll PATH         basalt_capi.dll path\n  --port PORT             HTTP listen port (default: 8084)\n  --host 127.0.0.1|0.0.0.0 Bind address (default: 127.0.0.1)\n  --web-dir DIR           Optional Basalt-Ada serve/web static directory\n  --max-context N         Max context tokens (default: 32768)\n  --kv FMT                KV cache format (default: int8)\n  --ple-io direct|ram     PLE n-gram I/O mode (default: direct)\n  --expert-cache N        VRAM expert cache slots (default: 0 = auto)\n  --vram-reserve-mib N    VRAM reserve MiB (default: 0)\n  --spec N                Speculative window (default: 0 = auto, 1 = off, >=2 = width)\n  --resident-experts      Pin off-card CPU experts in RAM (default: on)\n  --no-resident-experts   Leave off-card CPU experts unpinned\n  --resident-budget-gib N Explicit RAM budget in GiB for resident experts (default: auto)\n  --ablate FILE           Runtime abliteration_edit.safetensors path (default: off)\n  --kv-resident N         KV positions kept in VRAM (default: 0 = all)\n  --kv-floor N            Elastic KV floor in positions (default: 0 = elastic, -1 = hold the full context)\n  --pool-workers N        CPU expert pool workers (default: 0 = auto)\n  --draft-experts N       Experts kept for the drafter (default: 0 = engine default)\n  --gpu SPEC              GPU selection, e.g. 0, 0,1, or all (default: 0)\n  --gpu-mode MODE         Multi-GPU mode: peer, split, or tensor (default: single GPU)\n  --gpu-share SHARES      Relative GPU shares, e.g. 3,1 (default: auto)\n  --peer-reserve-mib N    VRAM reserved free on peer GPU in MiB (default: 600)\n  --expert-profile FILE   Expert usage profile (default: shipped profile)\n  --prefill-stride N      Read long prompts N tokens at a time so disconnects cancel them (default: 8192, or 0 = off for expert models)\n  --max-running N         Replies decoded at once, 1 to 8; the next requests wait in line (default: 1)\n  --no-prefix-capture     Do not cache shared prompt prefixes while idle\n  --no-grammar-spec       No speculative decoding under JSON / grammar constraints\n  --temperature F         Default sampling temperature (default: 0.7)\n  --top-p F               Default top_p (default: 0.95)\n  --top-k N               Default top_k (default: 40)\n  --min-p F               Default min_p (default: 0.05)\n  --repeat-penalty F      Default repetition_penalty (default: 1.0)\n  --presence-penalty F    Default presence_penalty (default: 0.0)\n  --frequency-penalty F   Default frequency_penalty (default: 0.0)\n  --penalty-last-n N      Default penalty window 0..4096 (default: 64)\n  --arch ARCH             Simulated architecture id for --sim (default: qwen4exp)\n  --sim                   Run with in-memory Engine.Sim (no GPU)\n  --doctor-capi           Print basalt_capi.dll diagnostics JSON\n  --bench-loopback        Run ABBA loopback SSE host-overhead benchmark\n"
 }
 
 pub fn main() -> u8 {
@@ -216,12 +249,23 @@ pub fn main() -> u8 {
             }
             let bind_label = if opts.bind_all { "0.0.0.0" } else { "127.0.0.1" }
 
+            let sdefs = basalt_blood.engine.SamplingDefaults {
+                temperature: opts.default_temperature,
+                top_p: opts.default_top_p,
+                top_k: opts.default_top_k,
+                min_p: opts.default_min_p,
+                repeat_penalty: opts.default_repeat_penalty,
+                presence_penalty: opts.default_presence_penalty,
+                frequency_penalty: opts.default_frequency_penalty,
+                penalty_last_n: opts.default_penalty_last_n,
+            }
             if opts.sim_mode {
                 let model_label = if opts.model_path.is_empty() { "basalt-blood-sim" } else { opts.model_path.clone() }
                 let sim_cf = if opts.sim_arch == "qwen4exp" { "qwen4" } else { opts.sim_arch.clone() }
                 return try {
                     let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?
                     defer basalt_blood.server.ServerRuntime.release(move rt)
+                    rt.set_sampling_defaults(sdefs)
                     provide {
                         http.SseHub.Memory(http.SseHubConfig {}),
                         basalt_blood.engine.Engine.SimWithDialect(model_label, opts.sim_arch, sim_cf),
@@ -307,6 +351,7 @@ pub fn main() -> u8 {
             try {
                 let rt = basalt_blood.server.ServerRuntime.new(opts.web_dir)?
                 defer basalt_blood.server.ServerRuntime.release(move rt)
+                rt.set_sampling_defaults(sdefs)
                 provide {
                     http.SseHub.Memory(http.SseHubConfig {}),
                     basalt_blood.ffi.LiveEngine(live_cfg),

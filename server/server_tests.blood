@@ -763,3 +763,44 @@ test "OpenAI chat parsing keeps first-entry-wins, escaped keys, and nulls with o
     assert req.gen.sampling.max_tokens == 7u32
     assert req.gen.prompt.contains("one") && !req.gen.prompt.contains("two")
 }
+
+test "Server sampling defaults inherit on omitted fields, honor repetition_penalty alias, and skip penalties on greedy" {
+    let defs = basalt_blood.engine.SamplingDefaults {
+        temperature: 0.8f32,
+        top_p: 0.92f32,
+        top_k: 50i32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.05f32,
+        presence_penalty: 0.25f32,
+        frequency_penalty: 0.1f32,
+        penalty_last_n: 1024i32,
+    }
+    // 1. Omitted fields inherit server defaults
+    let r1 = parse_openai_chat_with_defaults(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "m", .MuseGlimmer, "", "2026-12-31", defs,
+    ) catch { ApiError { .. } => { assert false; return } }
+    assert r1.gen.sampling.temperature == 0.8f32
+    assert r1.gen.sampling.min_p == 0.0f32
+    assert r1.gen.sampling.presence_penalty == 0.25f32
+    assert r1.gen.sampling.repeat_penalty == 1.05f32
+    assert r1.gen.sampling.penalty_last_n == 1024i32
+
+    // 2. Explicit greedy request skips server-default penalties, preserves explicit overrides
+    let r2 = parse_openai_chat_with_defaults(
+        "{\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "m", .MuseGlimmer, "", "2026-12-31", defs,
+    ) catch { ApiError { .. } => { assert false; return } }
+    assert r2.gen.sampling.temperature == 0.0f32
+    assert r2.gen.sampling.repeat_penalty == 1.0f32
+    assert r2.gen.sampling.presence_penalty == 0.0f32
+    assert r2.gen.sampling.frequency_penalty == 0.0f32
+
+    // 3. repetition_penalty alias and penalty_last_n clamping (max 4096)
+    let r3 = parse_openai_chat_with_defaults(
+        "{\"repetition_penalty\":1.12,\"penalty_last_n\":9999,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "m", .MuseGlimmer, "", "2026-12-31", defs,
+    ) catch { ApiError { .. } => { assert false; return } }
+    assert r3.gen.sampling.repeat_penalty == 1.12f32
+    assert r3.gen.sampling.penalty_last_n == 4096i32
+}

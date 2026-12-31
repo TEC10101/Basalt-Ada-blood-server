@@ -19,6 +19,7 @@ pub const BASALT_LOAD_VRAM_RESERVE_GIVEN: u32 = 8u32
 pub const BASALT_CAP_DRAFTER: u32 = 4u32
 pub const BASALT_TRIM_RAM: u32 = 1u32
 pub const BASALT_TRIM_VRAM_SWEEP: u32 = 2u32
+pub const BASALT_PARK_STATE_ONLY: u32 = 2u32
 pub const BASALT_SAMPLE_GREEDY: u32 = 1u32
 pub const BASALT_SAMPLE_DRAW_DRAFTS: u32 = 2u32
 pub const BASALT_DECODE_DRAWN_DRAFTS: u32 = 2u32
@@ -754,6 +755,7 @@ pub struct LiveConfig {
 }
 
 priv const MAX_PREFIX_CHECKPOINTS: u64 = 6u64
+priv const MAX_TURN_CHECKPOINTS: u64 = 3u64
 priv const MIN_CHECKPOINT_TOKENS: u64 = 16u64
 /// A prefix shared by two conversations is worth its own checkpoint from this length on.
 priv const MIN_SHARED_PREFIX: u64 = 256u64
@@ -821,6 +823,7 @@ priv struct LiveFlight {
     note: RoundNote
     prompt: Vec<i32>
     prompt_end: u64
+    turn_ckpt_pos: u64
     pending_eos: bool
     forced_after_think: str
     top_logprobs: i32
@@ -842,6 +845,7 @@ priv struct Seat {
     sfx: basalt_blood.engine.SuffixDrafter
     live_tokens: Vec<i32>
     live_valid: bool
+    turn_ckpts: Vec<ParkCheckpoint>
     park_due: bool
     read_open: bool
     active: Option<LiveFlight>
@@ -891,6 +895,7 @@ priv struct LiveState {
     sfx: basalt_blood.engine.SuffixDrafter
     live_tokens: Vec<i32>
     live_valid: bool
+    turn_ckpts: Vec<ParkCheckpoint>
     checkpoints: Vec<ParkCheckpoint>
     checkpoint_seq: u64
     /// The live conversation has ended a reply and is not parked yet (`idle`, or a prompt that replaces it, does that).
@@ -1245,6 +1250,7 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
         sfx: basalt_blood.engine.SuffixDrafter.new(),
         live_tokens: Vec.with_capacity<i32>(4096u64),
         live_valid: false,
+        turn_ckpts: Vec.with_capacity<ParkCheckpoint>(MAX_TURN_CHECKPOINTS),
         checkpoints: Vec.with_capacity<ParkCheckpoint>(MAX_PREFIX_CHECKPOINTS),
         checkpoint_seq: 1u64,
         park_due: false,
@@ -1268,16 +1274,140 @@ priv fn open_live_state(cfg: LiveConfig) -> std.sync.Mutex<LiveState> needs { Ba
     })
 }
 
-priv fn release_all_checkpoints(mut st: LiveState) needs { BasaltCapiIndirect } {
-    if st.tbl.fp_park_release != 0u64 {
-        for i in 0u64..st.checkpoints.len() {
-            let ph = st.checkpoints[i].park_h
+priv fn release_checkpoint_vec(tbl: CapiTable, mut vec: Vec<ParkCheckpoint>) needs { BasaltCapiIndirect } {
+    if tbl.fp_park_release != 0u64 {
+        for i in 0u64..vec.len() {
+            let ph = vec[i].park_h
             if ph != 0u64 {
-                BasaltCapiIndirect.park_release(st.tbl.fp_park_release, ph)
+                BasaltCapiIndirect.park_release(tbl.fp_park_release, ph)
             }
         }
     }
-    st.checkpoints.clear()
+    vec.clear()
+}
+
+priv fn clear_turn_checkpoints(mut st: LiveState) needs { BasaltCapiIndirect } {
+    release_checkpoint_vec(st.tbl, mut st.turn_ckpts)
+}
+
+priv fn release_all_checkpoints(mut st: LiveState) needs { BasaltCapiIndirect } {
+    release_checkpoint_vec(st.tbl, mut st.checkpoints)
+    clear_turn_checkpoints(mut st)
+}
+
+/// Finds the pre-generation turn boundary inside `tokens[0..prefill_n]` past `resume_pos`.
+/// Stops right before the trailing turn-opener token (e.g. `<|start|>` or `<|im_start|>`) so
+/// the next request reuses the full conversation history even if the client strips reasoning blocks.
+pub fn find_turn_boundary(tokens: [i32], prefill_n: u64, resume_pos: u64, turn_tok: i32) -> u64 {
+    if prefill_n < MIN_CHECKPOINT_TOKENS || prefill_n <= resume_pos { return 0u64 }
+    let limit: u64 = if prefill_n < tokens.len() { prefill_n } else { tokens.len() }
+    if limit < MIN_CHECKPOINT_TOKENS || limit <= resume_pos { return 0u64 }
+    if turn_tok >= 0i32 {
+        let min_scan: u64 = if limit > 32u64 { limit - 32u64 } else { 0u64 }
+        let lo: u64 = if min_scan > resume_pos { min_scan } else { resume_pos }
+        let idx: u64 = limit
+        while idx > lo {
+            idx -= 1u64
+            if tokens[idx] == turn_tok {
+                return if idx > resume_pos && idx >= MIN_CHECKPOINT_TOKENS { idx } else { 0u64 }
+            }
+        }
+        return 0u64
+    }
+    limit
+}
+
+priv fn best_turn_match_in(ckpts: [ParkCheckpoint], prompt: [i32], prefill_n: u64) -> (Option<u64>, u64) {
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0u64
+    for i in 0u64..ckpts.len() {
+        let clen = ckpts[i].tokens.len()
+        if clen > best_len && tokens_prefix_match(ckpts[i].tokens.view_of(), prompt, prefill_n) {
+            best_len = clen
+            best_idx = .Some(i)
+        }
+    }
+    (best_idx, best_len)
+}
+
+/// Captures a lightweight `BASALT_PARK_STATE_ONLY` turn checkpoint (running_state only, zero global KV copy)
+/// for the current seat at `st.live_tokens.len()`.
+priv fn save_turn_checkpoint(mut st: LiveState) needs { BasaltCapiIndirect } {
+    if !st.live_valid || st.live_tokens.len() < MIN_CHECKPOINT_TOKENS { return }
+    if st.tbl.fp_session_park == 0u64 || st.tbl.fp_session_restore == 0u64 || st.tbl.fp_park_release == 0u64 {
+        return
+    }
+    for i in 0u64..st.turn_ckpts.len() {
+        if tokens_exact_eq(st.turn_ckpts[i].tokens.view_of(), st.live_tokens.view_of()) {
+            st.checkpoint_seq += 1u64
+            st.turn_ckpts[i].last_used_seq = st.checkpoint_seq
+            return
+        }
+    }
+    let park_cell = U64Cell { value: 0u64 }
+    let rc = BasaltCapiIndirect.session_park(st.tbl.fp_session_park, st.sess_h, BASALT_PARK_STATE_ONLY, mut park_cell)
+    if rc != BASALT_OK || park_cell.value == 0u64 {
+        return
+    }
+    let snap: Vec<i32> = Vec.with_capacity<i32>(st.live_tokens.len())
+    for i in 0u64..st.live_tokens.len() {
+        snap.push(st.live_tokens[i])
+    }
+    st.checkpoint_seq += 1u64
+    let entry = ParkCheckpoint {
+        park_h: park_cell.value,
+        tokens: move snap,
+        last_used_seq: st.checkpoint_seq,
+    }
+    if st.turn_ckpts.len() < MAX_TURN_CHECKPOINTS {
+        st.turn_ckpts.push(move entry)
+    } else {
+        let victim: u64 = 0u64
+        let oldest: u64 = st.turn_ckpts[0u64].last_used_seq
+        for i in 1u64..st.turn_ckpts.len() {
+            if st.turn_ckpts[i].last_used_seq < oldest {
+                oldest = st.turn_ckpts[i].last_used_seq
+                victim = i
+            }
+        }
+        let old_h = st.turn_ckpts[victim].park_h
+        if old_h != 0u64 {
+            BasaltCapiIndirect.park_release(st.tbl.fp_park_release, old_h)
+        }
+        let _ = std.mem.replace(mut st.turn_ckpts[victim], move entry)
+    }
+}
+
+priv fn restore_turn_checkpoint(mut st: LiveState, ti: u64) -> bool needs { BasaltCapiIndirect } {
+    if ti >= st.turn_ckpts.len() { return false }
+    let ph = st.turn_ckpts[ti].park_h
+    if ph == 0u64 { return false }
+    if BasaltCapiIndirect.session_restore(st.tbl.fp_session_restore, st.sess_h, ph) != BASALT_OK {
+        // Stale or mismatched state-only checkpoint: drop all turn checkpoints on this seat cleanly.
+        clear_turn_checkpoints(mut st)
+        return false
+    }
+    st.checkpoint_seq += 1u64
+    st.turn_ckpts[ti].last_used_seq = st.checkpoint_seq
+    let restored_len = st.turn_ckpts[ti].tokens.len()
+    st.live_tokens.clear()
+    push_tokens(mut st.live_tokens, st.turn_ckpts[ti].tokens.view_of())
+    st.live_valid = true
+    // Drop any turn checkpoints past `restored_len`, since positions >= restored_len will be overwritten.
+    let kept: Vec<ParkCheckpoint> = Vec.with_capacity<ParkCheckpoint>(MAX_TURN_CHECKPOINTS)
+    let old = std.mem.take(mut st.turn_ckpts)
+    while old.len() > 0u64 {
+        let item = old.pop() catch {
+            NotFound => break
+        }
+        if item.tokens.len() <= restored_len {
+            kept.push(move item)
+        } else if item.park_h != 0u64 && st.tbl.fp_park_release != 0u64 {
+            BasaltCapiIndirect.park_release(st.tbl.fp_park_release, item.park_h)
+        }
+    }
+    st.turn_ckpts = move kept
+    true
 }
 
 priv fn tokens_prefix_match(saved: [i32], prompt: [i32], max_len: u64) -> bool {
@@ -1353,6 +1483,7 @@ priv fn close_live_state(mut st: LiveState) needs { BasaltDlSys, BasaltCapiIndir
     for k in 0u64..st.seats.len() {
         if k == st.seat { continue }
         if st.seats[k].active is .Some(fl) && fl.grammar_sess is .Some(gs) { gs.close() }
+        release_checkpoint_vec(st.tbl, mut st.seats[k].turn_ckpts)
         BasaltCapiIndirect.session_destroy(st.tbl.fp_session_destroy, st.seats[k].sess_h)
     }
     release_all_checkpoints(mut st)
@@ -1574,6 +1705,7 @@ priv fn blank_seat() -> Seat {
         sfx: basalt_blood.engine.SuffixDrafter.new(),
         live_tokens: [],
         live_valid: false,
+        turn_ckpts: [],
         park_due: false,
         read_open: false,
         active: .None,
@@ -1587,6 +1719,7 @@ priv fn swap_seat(mut st: LiveState, k: u64) {
     std.mem.swap(mut st.sfx, mut st.seats[k].sfx)
     std.mem.swap(mut st.live_tokens, mut st.seats[k].live_tokens)
     std.mem.swap(mut st.live_valid, mut st.seats[k].live_valid)
+    std.mem.swap(mut st.turn_ckpts, mut st.seats[k].turn_ckpts)
     std.mem.swap(mut st.park_due, mut st.seats[k].park_due)
     std.mem.swap(mut st.read_open, mut st.seats[k].read_open)
     std.mem.swap(mut st.active, mut st.seats[k].active)
@@ -1636,7 +1769,19 @@ priv fn pick_seat(st: LiveState, prompt: [i32], prefill_n: u64) -> u64 {
         if (if here { st.active is .Some(_) } else { st.seats[k].active is .Some(_) }) { continue }
         let valid = if here { st.live_valid } else { st.seats[k].live_valid }
         let tokens = if here { st.live_tokens.view_of() } else { st.seats[k].live_tokens.view_of() }
-        let len: u64 = if valid && tokens_prefix_match(tokens, prompt, prefill_n) { tokens.len() } else { 0u64 }
+        let live_len: u64 = if valid && tokens_prefix_match(tokens, prompt, prefill_n) { tokens.len() } else { 0u64 }
+        let turn_len: u64 = if valid {
+            if here {
+                let (_, tl) = best_turn_match_in(st.turn_ckpts.view_of(), prompt, prefill_n)
+                tl
+            } else {
+                let (_, tl) = best_turn_match_in(st.seats[k].turn_ckpts.view_of(), prompt, prefill_n)
+                tl
+            }
+        } else {
+            0u64
+        }
+        let len: u64 = std.num.max(live_len, turn_len)
         let seq: u64 = if !valid || tokens.len() == 0u64 { 0u64 } else if here { st.used_seq } else { st.seats[k].used_seq }
         if !found || len > best_len || (len == best_len && seq < best_seq) {
             found = true
@@ -1650,6 +1795,7 @@ priv fn pick_seat(st: LiveState, prompt: [i32], prefill_n: u64) -> u64 {
 
 /// Gives the memory of the conversation in use back.
 priv fn empty_seat(mut st: LiveState) needs { BasaltCapiIndirect } {
+    clear_turn_checkpoints(mut st)
     st.live_valid = BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h) == BASALT_OK
     st.live_tokens.clear()
     st.room_epoch += 1u64
@@ -1867,12 +2013,14 @@ priv fn reset_session(mut st: LiveState, n_tok: u64) -> bool needs { BasaltCapiI
     } else {
         BasaltCapiIndirect.session_reset(st.tbl.fp_session_reset, st.sess_h)
     }
+    clear_turn_checkpoints(mut st)
     st.live_tokens.clear()
     st.live_valid = rc == BASALT_OK
     rc == BASALT_OK
 }
 
 priv fn restore_checkpoint(mut st: LiveState, ci: u64) -> bool needs { BasaltCapiIndirect } {
+    clear_turn_checkpoints(mut st)
     if BasaltCapiIndirect.session_restore(st.tbl.fp_session_restore, st.sess_h, st.checkpoints[ci].park_h) != BASALT_OK {
         st.live_valid = false
         return false
@@ -2542,7 +2690,9 @@ priv fn step_seat(mut st: LiveState) -> basalt_blood.engine.StepEvent needs { Ba
 
     if fl.prompt.len() > 0u64 && !fl.cancelled {
         let from: u64 = st.live_tokens.len()
-        let to: u64 = stride_end(stride_now(st), from, fl.prompt_end)
+        let raw_to: u64 = stride_end(stride_now(st), from, fl.prompt_end)
+        let stop_turn: bool = fl.turn_ckpt_pos > from && fl.turn_ckpt_pos <= raw_to
+        let to: u64 = if stop_turn { fl.turn_ckpt_pos } else { raw_to }
         let t_read = std.perf.now_ns()
         let rc = read_prompt(mut st, fl.prompt.view_of(), from, to, fl.prompt_end - from)
         if rc != BASALT_OK {
@@ -2558,12 +2708,27 @@ priv fn step_seat(mut st: LiveState) -> basalt_blood.engine.StepEvent needs { Ba
             st.active = .Some(move fl)
             return .Failed { message: err }
         }
+        let done_pos: u64 = to
+        if stop_turn {
+            save_turn_checkpoint(mut st)
+            fl.turn_ckpt_pos = 0u64
+            if to < fl.prompt_end && fl.prompt_end - to <= 32u64 {
+                let rc_tail = read_prompt(mut st, fl.prompt.view_of(), to, fl.prompt_end, fl.prompt_end - to)
+                if rc_tail != BASALT_OK {
+                    let err = capi_last_err_str(st.tbl)
+                    fl.prompt = []
+                    st.active = .Some(move fl)
+                    return .Failed { message: err }
+                }
+                done_pos = fl.prompt_end
+            }
+        }
         fl.prompt_ms += (std.perf.now_ns() - t_read).to_f64() / 1_000_000.0
         if fl.completion_tokens == 0u32 { fl.decode_start_ns = std.perf.now_ns() }
-        if to >= fl.prompt_end { fl.prompt = [] }
+        if done_pos >= fl.prompt_end { fl.prompt = [] }
         let total = fl.prompt_tokens
         st.active = .Some(move fl)
-        return .Prefill { done_tokens: to.to_u32(), total_tokens: total }
+        return .Prefill { done_tokens: done_pos.to_u32(), total_tokens: total }
     }
 
     let others: u64 = if st.batch_rows > 0u64 { others_running(st) } else { 0u64 }
@@ -2845,10 +3010,11 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
             } else {
                 0u64
             }
-            // This prompt takes the session from the conversation in it: park that one now if no idle moment has.
-            if live_match_len == 0u64 { park_if_due(mut st) }
-            st.park_due = false
-
+            let (best_turn_idx, best_turn_len): (Option<u64>, u64) = if st.live_valid {
+                best_turn_match_in(st.turn_ckpts.view_of(), st.tok_scratch.view_of(), prefill_n)
+            } else {
+                (.None, 0u64)
+            }
             let best_cp_idx: Option<u64> = .None
             let best_cp_len: u64 = 0u64
             if st.tbl.fp_session_restore != 0u64 {
@@ -2862,38 +3028,69 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                     }
                 }
             }
-            note_shared_prefix(mut st, prefill_n, std.num.max(live_match_len, best_cp_len))
+            // Only park the previous conversation when this prompt switches away from its live/turn KV lineage.
+            let stay_on_live = (live_match_len > 0u64 || best_turn_len > 0u64) && best_cp_len <= std.num.max(live_match_len, best_turn_len)
+            if !stay_on_live { park_if_due(mut st) }
+            st.park_due = false
+
+            let best_reuse: u64 = std.num.max(live_match_len, std.num.max(best_turn_len, best_cp_len))
+            note_shared_prefix(mut st, prefill_n, best_reuse)
 
             let resume_pos: u64 = 0u64
-            if best_cp_len > live_match_len && best_cp_idx is .Some(ci) && restore_checkpoint(mut st, ci) {
-                resume_pos = best_cp_len
-            } else if live_match_len > 0u64 && best_cp_len <= live_match_len {
+            if live_match_len > 0u64 && live_match_len >= best_turn_len && live_match_len >= best_cp_len {
                 resume_pos = live_match_len
+            } else if best_turn_len > 0u64 && best_turn_len >= best_cp_len && best_turn_idx is .Some(ti) && restore_turn_checkpoint(mut st, ti) {
+                resume_pos = best_turn_len
+            } else if best_cp_len > 0u64 && best_cp_idx is .Some(ci) && restore_checkpoint(mut st, ci) {
+                resume_pos = best_cp_len
             } else if st.live_valid && st.live_tokens.len() == 0u64 {
                 ()
             } else if !reset_session(mut st, n_tok) {
                 fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
             }
 
-            // 3. Delta-prefill tokens[resume_pos..prefill_n), up to one stride here and the rest in `next_step`; the final
-            // token stays as row 0 of the first decode_window.
-            let read_to: u64 = stride_end(stride_now(st), resume_pos, prefill_n)
-            if read_to > resume_pos {
+            // 3. Delta-prefill tokens[resume_pos..prefill_n), capturing a lightweight state-only turn checkpoint at
+            // the pre-generation boundary (`turn_pos`) so stripped reasoning blocks rewind in-place instead of cold-prefilling.
+            let turn_pos: u64 = find_turn_boundary(st.tok_scratch.view_of(), prefill_n, resume_pos, st.vocab.turn_token_id)
+            let raw_read_to: u64 = stride_end(stride_now(st), resume_pos, prefill_n)
+            let stop_at_turn: bool = turn_pos > resume_pos && turn_pos <= raw_read_to
+            let first_to: u64 = if stop_at_turn { turn_pos } else { raw_read_to }
+            let read_to: u64 = resume_pos
+            let turn_pos_rem: u64 = turn_pos
+            if first_to > resume_pos {
                 let toks = std.mem.take(mut st.tok_scratch)
-                let rc_pf = read_prompt(mut st, toks.view_of(), resume_pos, read_to, prefill_n - resume_pos)
-                st.tok_scratch = move toks
-                if rc_pf == BASALT_ERR_REFUSED && st.seats.len() > 1u64 {
-                    let err = capi_last_err_str(st.tbl)
-                    close_read(mut st)
-                    let freed = free_idle_seats(mut st)
-                    let _ = reset_session(mut st, 0u64)
-                    if freed || others_running(st) > 0u64 {
-                        st.crowded = !freed
-                        fail basalt_blood.engine.EngineError { kind: .Busy, message: err }
+                let rc_pf = read_prompt(mut st, toks.view_of(), resume_pos, first_to, prefill_n - resume_pos)
+                if rc_pf == BASALT_OK {
+                    read_to = first_to
+                    if stop_at_turn {
+                        save_turn_checkpoint(mut st)
+                        turn_pos_rem = 0u64
+                        if first_to < prefill_n && prefill_n - first_to <= 32u64 {
+                            let rc_tail = read_prompt(mut st, toks.view_of(), first_to, prefill_n, prefill_n - first_to)
+                            st.tok_scratch = move toks
+                            if rc_tail != BASALT_OK {
+                                fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
+                            }
+                            read_to = prefill_n
+                        } else {
+                            st.tok_scratch = move toks
+                        }
+                    } else {
+                        st.tok_scratch = move toks
                     }
-                    fail basalt_blood.engine.EngineError { kind: .Internal, message: err }
-                }
-                if rc_pf != BASALT_OK {
+                } else {
+                    st.tok_scratch = move toks
+                    if rc_pf == BASALT_ERR_REFUSED && st.seats.len() > 1u64 {
+                        let err = capi_last_err_str(st.tbl)
+                        close_read(mut st)
+                        let freed = free_idle_seats(mut st)
+                        let _ = reset_session(mut st, 0u64)
+                        if freed || others_running(st) > 0u64 {
+                            st.crowded = !freed
+                            fail basalt_blood.engine.EngineError { kind: .Busy, message: err }
+                        }
+                        fail basalt_blood.engine.EngineError { kind: .Internal, message: err }
+                    }
                     fail basalt_blood.engine.EngineError { kind: .Internal, message: capi_last_err_str(st.tbl) }
                 }
             } else if resume_pos > 0u64 {
@@ -2927,7 +3124,8 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
             sp.penalty_freq = req.sampling.frequency_penalty
             sp.penalty_present = req.sampling.presence_penalty
             if req.sampling.repeat_penalty != 1.0f32 || req.sampling.frequency_penalty != 0.0f32 || req.sampling.presence_penalty != 0.0f32 {
-                sp.penalty_last_n = 64i32
+                let pln: i32 = if req.sampling.penalty_last_n > 0i32 { req.sampling.penalty_last_n } else { 64i32 }
+                sp.penalty_last_n = if pln > 4096i32 { 4096i32 } else { pln }
             }
 
             // 5. Optional pkg/grammar constrained decoding
@@ -2980,6 +3178,7 @@ pub layer LiveEngine(cfg: LiveConfig): basalt_blood.engine.Engine needs { Basalt
                 },
                 prompt: if read_to < prefill_n { st.tok_scratch.clone() } else { [] },
                 prompt_end: prefill_n,
+                turn_ckpt_pos: turn_pos_rem,
                 pending_eos: false,
                 forced_after_think: req.forced_after_think.clone(),
                 top_logprobs: req.top_logprobs,

@@ -208,6 +208,7 @@ priv struct CachedModelMeta {
 
 priv struct ServerState {
     web_dir: str
+    sampling_defaults: basalt_blood.engine.SamplingDefaults
     next_flight_id: u64
     cached_meta: Option<CachedModelMeta>
     flights: std.SecureMap<u64, std.Box<ActiveFlight>>
@@ -242,6 +243,7 @@ pub fn ServerRuntime.new(web_dir: str) -> ServerRuntime needs { std.sys.Random, 
     let now_sec = unix_now_sec()
     let st = ServerState {
         web_dir: web_dir.clone(),
+        sampling_defaults: basalt_blood.engine.SamplingDefaults {},
         next_flight_id: 1u64,
         cached_meta: .None,
         flights,
@@ -278,6 +280,12 @@ pub fn ServerRuntime.release(move rt: ServerRuntime) {
 
 /// Gives streaming pulls the running server's wake handle, so they can hand each chunk to the socket (`yield_pull`).
 /// Without one (`http.TestServer`), pulls run back to back.
+pub fn ServerRuntime.set_sampling_defaults(rt: ServerRuntime, defs: basalt_blood.engine.SamplingDefaults) {
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        st.sampling_defaults = defs
+    }
+}
+
 pub fn ServerRuntime.attach_wake(rt: ServerRuntime, move handle: http.ServerHandle) {
     let old = std.sync.Shared.with_mutex(rt.inner) { mut st => std.mem.replace(mut st.wake, .Some(move handle)) }
     match move old {
@@ -1808,7 +1816,8 @@ priv fn handle_exchange_request(
         }
         ROUTE_PROPS => {
             let info = basalt_blood.engine.Engine.info()
-            .Reply(json_response(200u16, format_props_json(info)))
+            let defs = std.sync.Shared.with_mutex(rt.inner) { st => st.sampling_defaults }
+            .Reply(json_response(200u16, format_props_json_with_defaults(info, defs)))
         }
         ROUTE_SLOTS => {
             let info = basalt_blood.engine.Engine.info()
@@ -1957,16 +1966,17 @@ priv fn handle_exchange_request(
         }
         ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
             let meta_m = get_cached_model_meta(rt)
+            let sdefs = std.sync.Shared.with_mutex(rt.inner) { st => st.sampling_defaults }
             let body_bytes: [u8] = req.body_bytes()
             let today = basalt_blood.chat.civil_date_from_unix_sec(now_sec)
             let parsed = match req.route_id {
-                ROUTE_CHAT => parse_openai_chat_ex(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today) catch {
+                ROUTE_CHAT => parse_openai_chat_with_defaults(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today, sdefs) catch {
                     err => return .Reply(api_error_response(err))
                 }
-                ROUTE_COMPLETIONS => parse_openai_completion(body_bytes, meta_m.model_id) catch {
+                ROUTE_COMPLETIONS => parse_openai_completion_with_defaults(body_bytes, meta_m.model_id, sdefs) catch {
                     err => return .Reply(api_error_response(err))
                 }
-                _ => parse_anthropic_messages_ex(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today) catch {
+                _ => parse_anthropic_messages_with_defaults(body_bytes, meta_m.model_id, meta_m.chat_format, meta_m.hytk_suffix, today, sdefs) catch {
                     err => return .Reply(api_error_response(err))
                 }
             }
